@@ -219,6 +219,11 @@ pub const RECORDS: &[(&str, &[&str])] = &[
             // program offset / count of the team members (team order)
             "team",
             "team_count",
+            // program offsets / counts of the indices of the skills of priority 1 (SkillsFirst) and 0 (SkillsSecond)
+            "prio1",
+            "prio1_count",
+            "prio0",
+            "prio0_count",
         ],
     ),
     // Program: a skill.
@@ -271,7 +276,8 @@ pub const RECORDS: &[(&str, &[&str])] = &[
         ],
     ),
     // Program: a condition term.
-    ("PT", &["kind", "op", "rh", "group", "state", "p0", "p1", "p2"]),
+    // `fixed`: for a term on a fact fixed from the start, 1 if it holds and 2 if not (trigger::fixed_truth); else 0.
+    ("PT", &["kind", "op", "rh", "group", "state", "p0", "p1", "p2", "fixed"]),
     // Program: an ability slot.
     (
         "PA",
@@ -298,8 +304,25 @@ pub const RECORDS: &[(&str, &[&str])] = &[
             "state",
         ],
     ),
-    // State: a skill detail.
-    ("AD", &["is_activated", "left_time", "cool_down_time", "need_pre", "increment_count", "additional_time"]),
+    // State: a skill detail. The wakes of the precondition and the condition (trigger::Wake: phase i32, distance f32,
+    // sentinel term index or u32::MAX), as the CPU keeps them.
+    (
+        "AD",
+        &[
+            "is_activated",
+            "left_time",
+            "cool_down_time",
+            "need_pre",
+            "increment_count",
+            "additional_time",
+            "pre_wake_phase",
+            "pre_wake_distance",
+            "pre_wake_sentinel",
+            "main_wake_phase",
+            "main_wake_distance",
+            "main_wake_sentinel",
+        ],
+    ),
     // State: an ability. Modifier handles are runs of consecutive modifier ids (one per activation).
     ("AA", &["value_on_activate", "additional_activate_count", "aa_count", "run_count", "runs"]),
 ];

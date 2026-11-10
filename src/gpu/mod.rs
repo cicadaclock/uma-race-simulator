@@ -15,7 +15,9 @@ pub mod layout;
 pub mod pack;
 pub mod run;
 pub mod shaders;
+pub mod simulate;
 pub mod skills;
 pub mod spirv;
 
-pub use context::{Buffer, DeviceInfo, FloatControls, Gpu, Kernel, as_bytes};
+pub use context::{Buffer, DeviceInfo, FloatControls, Gpu, Kernel, KernelStats, as_bytes};
+pub use simulate::{GpuSim, needs_cpu};

@@ -46,6 +46,12 @@ pub struct DeviceInfo {
     /// Nanoseconds per timestamp tick, and the valid timestamp bits of the queue (0: no timestamps).
     pub timestamp_period: f32,
     pub timestamp_bits: u32,
+    /// The subgroup sizes a compute kernel can be built with (`VK_EXT_subgroup_size_control`; (0, 0): no control).
+    pub subgroup_sizes: (u32, u32),
+    /// `VK_AMD_shader_info`: the driver reports each kernel's registers and scratch.
+    pub shader_info: bool,
+    /// `VK_KHR_pipeline_executable_properties`: the driver reports each kernel's subgroup size and statistics.
+    pub executable_info: bool,
 }
 
 impl DeviceInfo {
@@ -75,6 +81,24 @@ pub struct Gpu {
     /// driver version).
     pipeline_cache: vk::PipelineCache,
     cache_path: Option<std::path::PathBuf>,
+    /// The subgroup size every kernel is built with: 32 where the device lets a compute kernel ask for it, else
+    /// `UMA_GPU_WAVE` (0: the driver's choice).
+    pub wave: u32,
+    /// Whether `wave` came from UMA_GPU_WAVE (then it holds for every kernel).
+    pub wave_from_env: bool,
+    /// Build kernels so that [`Kernel::stats`] has the driver's statistics (`VK_KHR_pipeline_executable_properties`;
+    /// a driver may not cache such pipelines with the others).
+    pub capture_stats: bool,
+    shader_info: Option<ash::amd::shader_info::Device>,
+    executable_info: Option<ash::khr::pipeline_executable_properties::Device>,
+}
+
+/// A kernel as the driver compiled it: its subgroup size and statistics (registers, spills, scratch), with the
+/// driver's names (`VK_KHR_pipeline_executable_properties`, `VK_AMD_shader_info`).
+#[derive(Clone, Debug, Default)]
+pub struct KernelStats {
+    pub subgroup_size: Option<u32>,
+    pub values: Vec<(String, u64)>,
 }
 
 struct Opened {
@@ -85,6 +109,7 @@ struct Opened {
     memory: vk::PhysicalDeviceMemoryProperties,
     info: DeviceInfo,
     modes: FloatModes,
+    wave: u32,
 }
 
 /// A storage buffer. Host buffers are mapped and read/written directly; device buffers go through a staging copy.
@@ -95,6 +120,15 @@ pub struct Buffer<'g> {
     pub size: u64,
     mapped: Option<*mut u8>,
     _gpu: PhantomData<&'g Gpu>,
+}
+
+impl Buffer<'_> {
+    /// The memory of a host buffer as words (None for a device buffer).
+    pub fn words_mut(&mut self) -> Option<&mut [u32]> {
+        let p = self.mapped?;
+        // Mapped for the buffer's whole size, which only this `&mut` reaches.
+        Some(unsafe { std::slice::from_raw_parts_mut(p as *mut u32, (self.size / 4) as usize) })
+    }
 }
 
 impl Drop for Buffer<'_> {
@@ -165,12 +199,23 @@ impl Gpu {
                 fma64_fused: false,
                 pipeline_cache: vk::PipelineCache::null(),
                 cache_path: None,
+                wave: o.wave,
+                wave_from_env: std::env::var_os("UMA_GPU_WAVE").is_some(),
+                capture_stats: false,
+                shader_info: None,
+                executable_info: None,
             },
             Err(e) => {
                 unsafe { instance.destroy_instance(None) };
                 return Err(e);
             }
         };
+        if gpu.info.shader_info {
+            gpu.shader_info = Some(ash::amd::shader_info::Device::new(&gpu.instance, &gpu.device));
+        }
+        if gpu.info.executable_info {
+            gpu.executable_info = Some(ash::khr::pipeline_executable_properties::Device::new(&gpu.instance, &gpu.device));
+        }
         // UMA_GPU_PIPELINE_CACHE: the cache file, or "off".
         gpu.cache_path = match std::env::var_os("UMA_GPU_PIPELINE_CACHE") {
             Some(v) if v == "off" => None,
@@ -185,7 +230,10 @@ impl Gpu {
             Err(_) => unsafe { gpu.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }
                 .map_err(vkerr("vkCreatePipelineCache"))?,
         };
-        let (f32_fused, f64_fused) = gpu.probe_fma()?;
+        // UMA_GPU_NO_PROBE: assume a fused fma without running the probe, for a device that can only compile (Mesa's
+        // RADV null device, scripts/radv_stats.sh). Results on a real device are then not checked to be exact.
+        let (f32_fused, f64_fused) =
+            if std::env::var_os("UMA_GPU_NO_PROBE").is_some() { (true, true) } else { gpu.probe_fma()? };
         gpu.fma32_fused = f32_fused;
         gpu.fma64_fused = f64_fused;
         Ok(gpu)
@@ -241,12 +289,37 @@ impl Gpu {
     }
 
     fn describe(instance: &ash::Instance, pd: vk::PhysicalDevice, index: usize) -> DeviceInfo {
+        let exts = unsafe { instance.enumerate_device_extension_properties(pd) }.unwrap_or_default();
+        let has_ext = |name: &CStr| exts.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == name));
+        let size_control = has_ext(c"VK_EXT_subgroup_size_control");
+        let executable_info = has_ext(c"VK_KHR_pipeline_executable_properties");
+        let mut f2 = vk::PhysicalDeviceFeatures2::default();
+        let mut sf = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
+        let mut ef = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default();
+        if size_control {
+            f2 = f2.push_next(&mut sf);
+        }
+        if executable_info {
+            f2 = f2.push_next(&mut ef);
+        }
+        unsafe { instance.get_physical_device_features2(pd, &mut f2) };
+        let size_control = size_control && sf.subgroup_size_control == vk::TRUE;
+        let executable_info = executable_info && ef.pipeline_executable_info == vk::TRUE;
+        let mut sp = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         let mut fc = vk::PhysicalDeviceFloatControlsProperties::default();
         let mut sg = vk::PhysicalDeviceSubgroupProperties::default();
         let mut drv = vk::PhysicalDeviceDriverProperties::default();
         let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut fc).push_next(&mut sg).push_next(&mut drv);
+        if size_control {
+            p2 = p2.push_next(&mut sp);
+        }
         unsafe { instance.get_physical_device_properties2(pd, &mut p2) };
         let props = p2.properties;
+        let subgroup_sizes = if size_control && sp.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE) {
+            (sp.min_subgroup_size, sp.max_subgroup_size)
+        } else {
+            (0, 0)
+        };
         let t = |b: vk::Bool32| b == vk::TRUE;
         DeviceInfo {
             index,
@@ -259,6 +332,9 @@ impl Gpu {
             max_workgroups_x: props.limits.max_compute_work_group_count[0],
             timestamp_period: props.limits.timestamp_period,
             timestamp_bits: 0,
+            subgroup_sizes,
+            shader_info: has_ext(c"VK_AMD_shader_info"),
+            executable_info,
             float_controls: FloatControls {
                 denorm_preserve_32: t(fc.shader_denorm_preserve_float32),
                 denorm_preserve_64: t(fc.shader_denorm_preserve_float64),
@@ -313,8 +389,43 @@ impl Gpu {
         info.timestamp_bits = families[qf as usize].timestamp_valid_bits;
         let prio = [1.0f32];
         let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qf).queue_priorities(&prio)];
+        // Every kernel is built for 32-lane subgroups where the device allows it: on the RX 7900 XT the step runs 12 %
+        // faster than with the driver's choice of 64. UMA_GPU_WAVE sets another size (32 or 64 on AMD), or 0 for the
+        // driver's choice.
+        let (lo, hi) = info.subgroup_sizes;
+        let wave = match std::env::var("UMA_GPU_WAVE") {
+            Ok(v) => {
+                let w: u32 = v.parse().map_err(|_| format!("UMA_GPU_WAVE={v:?}: a subgroup size, or 0"))?;
+                if w != 0 && (!(lo..=hi).contains(&w) || !w.is_power_of_two()) {
+                    return Err(format!("UMA_GPU_WAVE={w}: {} builds compute kernels with subgroup sizes {lo} to {hi}", info.name));
+                }
+                w
+            }
+            Err(_) if lo != 0 && (lo..=hi).contains(&32) => 32,
+            Err(_) => 0,
+        };
+        let mut exts: Vec<*const std::ffi::c_char> = Vec::new();
+        if info.shader_info {
+            exts.push(c"VK_AMD_shader_info".as_ptr());
+        }
+        // Subgroup size control whenever the device has it: kernels may also ask for a size of their own.
+        let size_control_on = info.subgroup_sizes.0 != 0;
+        if size_control_on {
+            exts.push(c"VK_EXT_subgroup_size_control".as_ptr());
+        }
+        if info.executable_info {
+            exts.push(c"VK_KHR_pipeline_executable_properties".as_ptr());
+        }
+        let mut size_control = vk::PhysicalDeviceSubgroupSizeControlFeatures::default().subgroup_size_control(true);
+        let mut executable = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default().pipeline_executable_info(true);
         let features = vk::PhysicalDeviceFeatures::default().shader_float64(true).shader_int64(true);
-        let dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_features(&features);
+        let mut dci = vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_features(&features).enabled_extension_names(&exts);
+        if size_control_on {
+            dci = dci.push_next(&mut size_control);
+        }
+        if info.executable_info {
+            dci = dci.push_next(&mut executable);
+        }
         let device = unsafe { instance.create_device(pd, &dci, None) }.map_err(vkerr("vkCreateDevice"))?;
         let queue = unsafe { device.get_device_queue(qf, 0) };
         let destroy = |e: String| {
@@ -354,7 +465,17 @@ impl Gpu {
             rounding_rte_32: fc.rounding_rte_32,
             rounding_rte_64: fc.rounding_rte_64,
         };
-        Ok(Opened { device, queue, command_pool, descriptor_pool, memory, info, modes })
+        Ok(Opened { device, queue, command_pool, descriptor_pool, memory, info, modes, wave })
+    }
+
+    /// The largest device-local heap and the largest other heap (system memory the device can see), in bytes. On a
+    /// device whose heaps are all device-local, both are the largest.
+    pub fn memory_heaps(&self) -> (u64, u64) {
+        let heaps = &self.memory.memory_heaps[..self.memory.memory_heap_count as usize];
+        let local = |h: &vk::MemoryHeap| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+        let device = heaps.iter().filter(|h| local(h)).map(|h| h.size).max().unwrap_or(0);
+        let host = heaps.iter().filter(|h| !local(h)).map(|h| h.size).max().unwrap_or(device);
+        (device, host)
     }
 
     fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags, prefer: vk::MemoryPropertyFlags) -> Option<u32> {
@@ -410,6 +531,21 @@ impl Gpu {
     /// A host-visible storage buffer (slower for the GPU; convenient for small data).
     pub fn host_buffer(&self, size: u64) -> Result<Buffer<'_>> {
         self.buffer(size, true)
+    }
+
+    /// Copies `(src, src byte offset, dst, dst byte offset, bytes)` regions in one submission and waits.
+    pub fn copy(&self, regions: &[(&Buffer, u64, &Buffer, u64, u64)]) -> Result<Duration> {
+        for &(src, so, dst, d_o, n) in regions {
+            assert!(so + n <= src.size && d_o + n <= dst.size, "copy out of bounds");
+        }
+        self.submit(|cb| unsafe {
+            for &(src, so, dst, d_o, n) in regions {
+                if n > 0 {
+                    let region = [vk::BufferCopy { src_offset: so, dst_offset: d_o, size: n }];
+                    self.device.cmd_copy_buffer(cb, src.buffer, dst.buffer, &region);
+                }
+            }
+        })
     }
 
     /// A device-local buffer holding `data`.
@@ -511,6 +647,12 @@ impl Gpu {
 
     /// Several kernels, compiled on one thread each (a driver compiles a pipeline on the calling thread).
     pub fn kernels(&self, list: &[(&[u8], usize, u32)]) -> Result<Vec<Kernel<'_>>> {
+        self.kernels_sized(list, &[])
+    }
+
+    /// [`Gpu::kernels`] with a subgroup size for each (`waves[i]`; 0 or missing: `wave`). A size the device cannot
+    /// require for compute kernels is ignored.
+    pub fn kernels_sized(&self, list: &[(&[u8], usize, u32)], waves: &[u32]) -> Result<Vec<Kernel<'_>>> {
         let d = &self.device;
         let mut parts = Vec::new();
         for &(spirv_bytes, buffers, push_bytes) in list {
@@ -542,21 +684,33 @@ impl Gpu {
         let pipelines: Vec<std::result::Result<vk::Pipeline, String>> = std::thread::scope(|sc| {
             let handles: Vec<_> = parts
                 .iter()
-                .map(|&(module, _, layout, ..)| {
+                .enumerate()
+                .map(|(i, &(module, _, layout, ..))| {
                     let d = d.clone();
                     let spec_data = spec_data;
+                    let (lo, hi) = self.info.subgroup_sizes;
+                    let wave = waves.get(i).copied().filter(|&w| w != 0 && lo != 0 && (lo..=hi).contains(&w)).unwrap_or(self.wave);
+                    let flags = if self.capture_stats && self.executable_info.is_some() {
+                        vk::PipelineCreateFlags::CAPTURE_STATISTICS_KHR
+                    } else {
+                        vk::PipelineCreateFlags::empty()
+                    };
                     sc.spawn(move || {
                         let spec_map = [
                             vk::SpecializationMapEntry { constant_id: 0, offset: 0, size: 4 },
                             vk::SpecializationMapEntry { constant_id: 1, offset: 4, size: 4 },
                         ];
                         let spec = vk::SpecializationInfo::default().map_entries(&spec_map).data(as_bytes(&spec_data));
-                        let stage = vk::PipelineShaderStageCreateInfo::default()
+                        let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(wave);
+                        let mut stage = vk::PipelineShaderStageCreateInfo::default()
                             .stage(vk::ShaderStageFlags::COMPUTE)
                             .module(module)
                             .name(c"main")
                             .specialization_info(&spec);
-                        let ci = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
+                        if wave != 0 {
+                            stage = stage.push_next(&mut size);
+                        }
+                        let ci = [vk::ComputePipelineCreateInfo::default().flags(flags).stage(stage).layout(layout)];
                         unsafe { d.create_compute_pipelines(cache, &ci, None) }
                             .map(|p| p[0])
                             .map_err(|(_, e)| format!("vkCreateComputePipelines: {e:?}"))
@@ -589,6 +743,39 @@ impl Gpu {
 }
 
 impl Kernel<'_> {
+    /// The driver's subgroup size and statistics for this kernel, where it reports them (None: it reports none).
+    pub fn stats(&self) -> Option<KernelStats> {
+        let mut out = KernelStats::default();
+        if let Some(ei) = &self.gpu.executable_info {
+            let info = vk::PipelineInfoKHR::default().pipeline(self.pipeline);
+            let execs = unsafe { ei.get_pipeline_executable_properties(&info) }.unwrap_or_default();
+            if let Some(e) = execs.first() {
+                out.subgroup_size = Some(e.subgroup_size);
+                let ex = vk::PipelineExecutableInfoKHR::default().pipeline(self.pipeline).executable_index(0);
+                for st in unsafe { ei.get_pipeline_executable_statistics(&ex) }.unwrap_or_default() {
+                    let v = match st.format {
+                        vk::PipelineExecutableStatisticFormatKHR::UINT64 => unsafe { st.value.u64 },
+                        vk::PipelineExecutableStatisticFormatKHR::INT64 => (unsafe { st.value.i64 }).max(0) as u64,
+                        vk::PipelineExecutableStatisticFormatKHR::BOOL32 => (unsafe { st.value.b32 }) as u64,
+                        _ => continue,
+                    };
+                    out.values.push((c_str(st.name_as_c_str()), v));
+                }
+            }
+        }
+        if let Some(si) = &self.gpu.shader_info {
+            if let Ok(s) = unsafe { si.get_shader_info_statistics(self.pipeline, vk::ShaderStageFlags::COMPUTE) } {
+                let u = s.resource_usage;
+                out.values.push(("used VGPRs".into(), u.num_used_vgprs as u64));
+                out.values.push(("physical VGPRs".into(), s.num_physical_vgprs as u64));
+                out.values.push(("used SGPRs".into(), u.num_used_sgprs as u64));
+                out.values.push(("scratch bytes".into(), u.scratch_mem_usage_in_bytes as u64));
+                out.values.push(("LDS bytes".into(), u.lds_usage_size_in_bytes as u64));
+            }
+        }
+        (out.subgroup_size.is_some() || !out.values.is_empty()).then_some(out)
+    }
+
     /// Runs `groups` workgroups with `buffers` bound in order and `push` as push constants; returns the
     /// submit-to-completion time.
     pub fn dispatch(&self, buffers: &[&Buffer], push: &[u8], groups: u32) -> Result<Duration> {

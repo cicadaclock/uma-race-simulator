@@ -38,6 +38,14 @@ required-features = ["gpu"]
 name = "gpu_bench"
 required-features = ["gpu"]
 
+[[bin]]
+name = "gpu_results"
+required-features = ["gpu"]
+
+[[example]]
+name = "gpu_compile"
+required-features = ["gpu"]
+
 [profile.dev]
 opt-level = 1
 

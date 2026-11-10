@@ -8,15 +8,15 @@ void calc_finish_order() {
     if (r_is_finish_order_calculated()) return;
     set_r_is_finish_order_calculated(true);
     int n = r_num_horses();
-    for (int k = 0; k < n; k++) sort_h[k] = k;
+    for (int k = 0; k < n; k++) sort_h_put(k, k);
     sort_mode = SORT_FINISH_TIME;
     if (!intro_sort(n)) set_r_gpu_fault(r_gpu_fault() | 2u);
     for (int order = 0; order < n; order++) {
-        uint i = uint(sort_h[order]);
+        uint i = uint(sort_h_at(order));
         set_r_finish_order_horse(uint(order), int(i));
         set_h_finish_order(i, order);
         if (order > 0) {
-            float prev = h_finish_time_scaled(uint(sort_h[order - 1]));
+            float prev = h_finish_time_scaled(uint(sort_h_at(order - 1)));
             set_h_finish_time_diff_from_prev(i, h_finish_time_scaled(i) - prev);
         }
     }

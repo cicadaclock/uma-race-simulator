@@ -54,12 +54,7 @@ void update_around_horses_param(uint i, float dt) {
         float lane = r_sv_lane(j) - my_lane_sv;
         float lane_abs = abs_keep_neg_zero(lane);
         float speed = my_speed - r_sv_last_speed(j);
-        set_h_ar_distance_gap(i, j, distance);
-        set_h_ar_distance_gap_abs(i, j, distance_abs);
-        set_h_ar_lane_gap(i, j, lane);
-        set_h_ar_lane_gap_abs(i, j, lane_abs);
-        set_h_ar_speed_gap(i, j, speed);
-        set_h_ar_speed_gap_abs(i, j, abs_keep_neg_zero(speed));
+        // The gaps themselves are not stored (race_state.glsl computes them from the snapshot where read).
         uint bit = 1u << j;
         if (ssd >= distance_abs && lane >= 0.0 && ssl >= lane) surround_out |= bit;
         if (distance > 0.0 && sd >= distance && sl >= lane_abs) surround_ahead |= bit;

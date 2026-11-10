@@ -23,4 +23,5 @@ void main() {
     bool is_end = r_frame_all_finished();
     end_step(is_end);
     if (is_end) set_r_race_done(true);
+    if (exact_unsettled) set_r_gpu_fault(r_gpu_fault() | FAULT_EXACT);
 }

@@ -752,6 +752,7 @@ fn run(args: &Args) -> Result<bool, String> {
     for (op, span) in OPS.iter().zip(&spans) {
         let (mut normal, mut normal_bad, mut sub, mut sub_bad) = (0usize, 0usize, 0usize, 0usize);
         let mut examples = Vec::new();
+        let mut sub_examples = Vec::new();
         for k in span.clone() {
             let t = &cases[k];
             let want = (op.cpu)(t);
@@ -765,9 +766,10 @@ fn run(args: &Args) -> Result<bool, String> {
                 normal += 1;
                 normal_bad += !ok as usize;
             }
-            if !ok && examples.len() < 3 && (!subnormal || op.class == Info) {
+            let list = if !subnormal || op.class == Info { &mut examples } else { &mut sub_examples };
+            if !ok && list.len() < 3 {
                 let ins: Vec<String> = [t.a, t.b, t.c].iter().zip(op.ins).filter(|(_, ty)| *ty != Unused).map(|(&v, ty)| show(ty, v)).collect();
-                examples.push(format!("    {}({}) = {}, GPU {}", op.name, ins.join(", "), show(op.out, want), show(op.out, got)));
+                list.push(format!("    {}({}) = {}, GPU {}", op.name, ins.join(", "), show(op.out, want), show(op.out, got)));
             }
         }
         if op.class == Info {
@@ -783,6 +785,9 @@ fn run(args: &Args) -> Result<bool, String> {
         println!("{:<20} {:>10} {:>10}   {:>16}   {}{}", op.name, thousands(normal), normal_bad, sub_col, op.what, mark);
         for e in examples {
             println!("{e}");
+        }
+        for e in sub_examples {
+            println!("{e}   (subnormal)");
         }
     }
 

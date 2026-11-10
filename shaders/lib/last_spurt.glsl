@@ -1,5 +1,6 @@
 // physics/last_spurt.rs: where to start the last spurt and at what speed, from the HP left. The candidate list of
-// the second pass lives in sort_key / ls_c_* (sort.glsl with SORT_CAP >= LS_MAX_CANDIDATES). Needs exact.glsl,
+// the second pass lives in sort_key / ls_c_* (sort.glsl with SORT_CAP >= LS_MAX_CANDIDATES), in scratch planes when
+// SORT_SCRATCH is defined (ls_c_* after the sort's). Needs exact.glsl,
 // race_state.glsl, net_random.glsl, sort.glsl, modifiers.glsl, queries.glsl, stats.glsl, transcend.glsl and
 // speed.glsl.
 
@@ -14,7 +15,23 @@ float lsp_cur_distance, lsp_hp, lsp_speed, lsp_guts, lsp_wiz, lsp_bts, lsp_multi
 int lsp_phase, lsp_course_distance;
 float ls_base_add;
 int ls_goal_buffer;
+#ifdef SORT_SCRATCH
+const uint LS_SCRATCH = SORT_SCRATCH + 2u * SORT_CAP + 96u;
+float ls_c_distance_at(int k) { return uintBitsToFloat(scr_get(LS_SCRATCH + uint(k))); }
+float ls_c_speed_at(int k) { return uintBitsToFloat(scr_get(LS_SCRATCH + SORT_CAP + uint(k))); }
+void ls_c_put(int k, float d, float v) {
+    scr_set(LS_SCRATCH + uint(k), floatBitsToUint(d));
+    scr_set(LS_SCRATCH + SORT_CAP + uint(k), floatBitsToUint(v));
+}
+#else
 float ls_c_distance[SORT_CAP], ls_c_speed[SORT_CAP];
+float ls_c_distance_at(int k) { return ls_c_distance[k]; }
+float ls_c_speed_at(int k) { return ls_c_speed[k]; }
+void ls_c_put(int k, float d, float v) {
+    ls_c_distance[k] = d;
+    ls_c_speed[k] = v;
+}
+#endif
 
 // Distance left to the goal minus the goal buffer, at least 0.
 float ls_remain_distance() {
@@ -84,9 +101,8 @@ void ls_speed_down_next(float v, float start_max, out float out_d, out float out
             if (n >= SORT_CAP) {
                 gpu_fault(FAULT_LAST_SPURT_SORT);
             } else {
-                ls_c_distance[n] = d;
-                ls_c_speed[n] = v;
-                sort_key[n] = t;
+                ls_c_put(n, d, v);
+                sort_key_put(int(n), t);
                 n++;
             }
         }
@@ -100,7 +116,7 @@ void ls_speed_down_next(float v, float start_max, out float out_d, out float out
         out_v = v_in;
         return;
     }
-    for (int j = 0; j < n; j++) sort_h[j] = j;
+    for (int j = 0; j < n; j++) sort_h_put(j, j);
     sort_mode = SORT_KEY_TRUNC;
     if (!intro_sort(n)) gpu_fault(FAULT_LAST_SPURT_SORT);
     float per = float(double(lsp_wiz) * double(p_ls_step2_per_val2()) + double(p_ls_step2_per_val1()));
@@ -108,13 +124,13 @@ void ls_speed_down_next(float v, float start_max, out float out_d, out float out
     for (int j = 0; j < n; j++) {
         int r = race_random_int(0u, 100);
         if (per > float(r)) {
-            chosen = sort_h[j];
+            chosen = sort_h_at(j);
             break;
         }
     }
-    if (chosen < 0) chosen = sort_h[n - 1];
-    out_d = ls_c_distance[chosen];
-    out_v = ls_c_speed[chosen];
+    if (chosen < 0) chosen = sort_h_at(n - 1);
+    out_d = ls_c_distance_at(chosen);
+    out_v = ls_c_speed_at(chosen);
 }
 
 // calc_last_spurt on a fresh LastSpurt (start -1, target speed = race base speed, result False).

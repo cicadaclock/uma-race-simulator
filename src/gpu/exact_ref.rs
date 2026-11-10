@@ -133,14 +133,19 @@ fn div_rn32_from(dev: &Dev, a: f32, b: f32, mut q: f32) -> f32 {
             return r;
         }
     }
-    let g = div_rn64_from(dev, a as f64, b as f64, (dev.hw_div64)(a as f64, b as f64)) as f32;
+    // Overflow, exactly: |a / b| >= 2^128 - 2^103 (the bound times |b| is exact in f64).
+    let (da, db) = (a as f64, b as f64);
+    if da.abs() >= f64::from_bits(0x47EF_FFFF_F000_0000) * db.abs() {
+        return signed32(neg, 0x7f80_0000);
+    }
+    let mut g = ((dev.hw_div64)(da, db) * f64::from_bits(0x3ff0_0000_0000_0001)) as f32;
     if !g.is_finite() {
-        return g;
+        g = signed32(neg, 0x7f7f_ffff);
     }
     if !near32(q, g) {
         q = g;
     }
-    div_rn32_f64(a, b, &mut q);
+    assert!(div_rn32_f64(a, b, &mut q), "{a:e} / {b:e}: the refinement did not settle (exact_unsettled)");
     if zero32(q) { signed32(neg, 0) } else { q }
 }
 
@@ -232,33 +237,34 @@ fn div_rn64_subnormal(dev: &Dev, ma: f64, mb: f64, q: f64, k: i32) -> f64 {
     f64::from_bits(n as u64)
 }
 
-fn div_rn64_scaled(dev: &Dev, a: f64, b: f64) -> f64 {
-    let neg = sign64(a) != sign64(b);
-    let (ma, ka) = frexp1_64(a);
-    let (mb, kb) = frexp1_64(b);
-    let (ma, mb) = (ma.abs(), mb.abs());
-    let q = div_rn64_core(dev, ma, mb, (dev.hw_div64)(ma, mb));
-    let k = ka - kb;
-    let e = exp64(q) as i32 - 1023 + k;
-    let r = if e > 1023 {
-        f64::INFINITY
-    } else if e >= -1022 {
-        let h = k / 2;
-        (q * pow2_64(h)) * pow2_64(k - h)
-    } else {
-        div_rn64_subnormal(dev, ma, mb, q, k)
-    };
-    if neg { -r } else { r }
-}
-
 fn div_rn64_from(dev: &Dev, a: f64, b: f64, q: f64) -> f64 {
     if !a.is_finite() || !b.is_finite() || zero64(a) || zero64(b) {
         return div_special64(a, b);
     }
-    if in_range64(a) && in_range64(b) && in_range64(q) && sign64(q) == (sign64(a) != sign64(b)) {
-        return div_rn64_core(dev, a, b, q);
+    let neg = sign64(a) != sign64(b);
+    let direct = in_range64(a) && in_range64(b) && in_range64(q) && sign64(q) == neg;
+    let (mut x, mut y, mut g, mut ka, mut kb) = (a, b, q, 0, 0);
+    if !direct {
+        let (ma, ea) = frexp1_64(a);
+        let (mb, eb) = frexp1_64(b);
+        (x, y, ka, kb) = (ma.abs(), mb.abs(), ea, eb);
+        g = (dev.hw_div64)(x, y);
     }
-    div_rn64_scaled(dev, a, b)
+    let r = div_rn64_core(dev, x, y, g);
+    if direct {
+        return r;
+    }
+    let k = ka - kb;
+    let e = exp64(r) as i32 - 1023 + k;
+    let s = if e > 1023 {
+        f64::INFINITY
+    } else if e >= -1022 {
+        let h = k / 2;
+        (r * pow2_64(h)) * pow2_64(k - h)
+    } else {
+        div_rn64_subnormal(dev, x, y, r, k)
+    };
+    if neg { -s } else { s }
 }
 
 // ------------------------------------------------------------------------------------------------- square roots
@@ -305,11 +311,11 @@ fn sqrt_rn32_from(dev: &Dev, x: f32, mut s: f32) -> f32 {
             return r;
         }
     }
-    let g = sqrt_rn64_from(dev, x as f64, (dev.hw_sqrt64)(x as f64)) as f32;
+    let g = ((dev.hw_sqrt64)(x as f64) * f64::from_bits(0x3ff0_0000_0000_0001)) as f32;
     if !near32(s, g) {
         s = g;
     }
-    sqrt_rn32_f64(x, &mut s);
+    assert!(sqrt_rn32_f64(x, &mut s), "sqrt {x:e}: the refinement did not settle (exact_unsettled)");
     s
 }
 
@@ -342,15 +348,18 @@ fn sqrt_rn64_from(dev: &Dev, x: f64, s: f64) -> f64 {
     if x.is_nan() || zero64(x) || sign64(x) || !x.is_finite() {
         return sqrt_special64(x);
     }
-    if in_range64(x) && in_range64(s) && !sign64(s) {
-        return sqrt_rn64_core(dev, x, s);
+    let direct = in_range64(x) && in_range64(s) && !sign64(s);
+    let (mut m, mut k, mut g) = (x, 0, s);
+    if !direct {
+        (m, k) = frexp1_64(x);
+        if k & 1 != 0 {
+            m *= 2.0;
+            k -= 1;
+        }
+        g = (dev.hw_sqrt64)(m);
     }
-    let (mut m, mut k) = frexp1_64(x);
-    if k & 1 != 0 {
-        m *= 2.0;
-        k -= 1;
-    }
-    sqrt_rn64_core(dev, m, (dev.hw_sqrt64)(m)) * pow2_64(k / 2)
+    let r = sqrt_rn64_core(dev, m, g);
+    if direct { r } else { r * pow2_64(k / 2) }
 }
 
 // ------------------------------------------------------------------------------------------------- tests
@@ -485,6 +494,17 @@ fn div32_every_path() {
             };
             let guess = if i % 2 == 0 { (dev.hw_div32)(a, b) } else { off32(a / b, r.k()) };
             check(a, b, guess);
+        }
+        // Quotients at the overflow threshold 2^128 - 2^103 (the halfway point above FLT_MAX).
+        let t = f64::from_bits(0x47EF_FFFF_F000_0000);
+        for i in 0..N / 10 {
+            let b = f32::from_bits(((r.u64() as u32) & 0x807f_ffff) | ((r.u64() % 30 + 97) as u32) << 23);
+            let a = (t * b as f64) as f32;
+            let a = [a, next_up32(a), next_down32(a)][i % 3];
+            if a.is_finite() {
+                check(a, b, (dev.hw_div32)(a, b));
+                check(a, b, off32(a / b, r.k()));
+            }
         }
     }
 }

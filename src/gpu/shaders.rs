@@ -34,6 +34,9 @@ pub const STAGE_POST_UPDATE: &[u8] = spv!("stage_post_update");
 pub const STAGE_END_STEP: &[u8] = spv!("stage_end_step");
 /// tick::begin_step (bindings: state, params).
 pub const STAGE_BEGIN_STEP: &[u8] = spv!("stage_begin_step");
+/// gpu_bench --profile: SkillsSecond with only the walk over the skills, and with the walk and the dormancy tests.
+pub const PROBE_SKILLS_WALK: &[u8] = spv!("probe_skills_walk");
+pub const PROBE_SKILLS_DORMANT: &[u8] = spv!("probe_skills_dormant");
 
 pub const ALL: &[(&str, &[u8])] = &[
     ("selftest_ops", SELFTEST_OPS),
@@ -49,4 +52,6 @@ pub const ALL: &[(&str, &[u8])] = &[
     ("stage_post_update", STAGE_POST_UPDATE),
     ("stage_end_step", STAGE_END_STEP),
     ("stage_begin_step", STAGE_BEGIN_STEP),
+    ("probe_skills_walk", PROBE_SKILLS_WALK),
+    ("probe_skills_dormant", PROBE_SKILLS_DORMANT),
 ];

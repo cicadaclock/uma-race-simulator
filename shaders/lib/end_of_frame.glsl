@@ -16,11 +16,11 @@ void update_running_style_first_and_last_order_horses() {
     sort_mode = SORT_ORDER;
     for (uint s = 1u; s < 5u; s++) {
         int len = r_style_len(s);
-        for (int k = 0; k < len; k++) sort_h[k] = r_style_horse(s * MAX_HORSES + uint(k));
+        for (int k = 0; k < len; k++) sort_h_put(k, r_style_horse(s * MAX_HORSES + uint(k)));
         if (!intro_sort(len)) set_r_gpu_fault(r_gpu_fault() | 4u);
-        for (int k = 0; k < len; k++) set_r_style_horse(s * MAX_HORSES + uint(k), sort_h[k]);
-        set_r_style_top_horse(s, len > 0 ? sort_h[0] : -1);
-        set_r_style_last_horse(s, len > 0 ? sort_h[len - 1] : -1);
+        for (int k = 0; k < len; k++) set_r_style_horse(s * MAX_HORSES + uint(k), sort_h_at(k));
+        set_r_style_top_horse(s, len > 0 ? sort_h_at(0) : -1);
+        set_r_style_last_horse(s, len > 0 ? sort_h_at(len - 1) : -1);
     }
 }
 

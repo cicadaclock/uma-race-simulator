@@ -11,13 +11,13 @@
 // pushed out to 1/45 lane past it. NaN counts as overlap.
 void update_overlap() {
     int n = r_num_horses();
-    for (int k = 0; k < n; k++) sort_h[k] = k;
+    for (int k = 0; k < n; k++) sort_h_put(k, k);
     sort_mode = SORT_LANE;
     if (!intro_sort(n)) set_r_gpu_fault(r_gpu_fault() | 16u);
-    set_force_check_next_lane_one_time(uint(sort_h[0]), false);
+    set_force_check_next_lane_one_time(uint(sort_h_at(0)), false);
     float gap = uintBitsToFloat(0x3cb60b61u);  // 0.022222223
     for (int k = 1; k < n; k++) {
-        uint prev = uint(sort_h[k - 1]), cur = uint(sort_h[k]);
+        uint prev = uint(sort_h_at(k - 1)), cur = uint(sort_h_at(k));
         float d = abs(h_distance(cur) - h_distance(prev));
         float l = abs(h_lane_distance(cur) - h_lane_distance(prev));
         if (!(d >= uintBitsToFloat(0x3ecccccdu)) && !(l >= gap)) {

@@ -17,4 +17,5 @@ void main() {
     st_lanes = pc.lanes;
     if (r_race_done()) return;  // the race ended in an earlier step
     post_update(pc.dt);
+    if (exact_unsettled) set_r_gpu_fault(r_gpu_fault() | FAULT_EXACT);
 }

@@ -14,6 +14,11 @@
 #[allow(dead_code)]
 pub const MAX_HORSES: u32 = 18;
 
+/// Per-lane working memory after the state planes (GLSL `scr_get` / `scr_set`): arrays a kernel would otherwise keep
+/// in registers. Never packed, read back or compared; a kernel leaves nothing there for another.
+#[allow(dead_code)]
+pub const SCRATCH_PLANES: u32 = 512;
+
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -226,13 +231,9 @@ pub const FIELDS: &[FieldSpec] = &[
     horse("after_goal_time", Kind::F32, 1),
     // ActiveLanePlanner: 0 Race, 1 AfterGoal
     horse("active_lane_planner", Kind::I32, 1),
-    // ai.around (AroundTable), indexed by the other horse
-    horse("ar_distance_gap", Kind::F32, MAX_HORSES),
-    horse("ar_distance_gap_abs", Kind::F32, MAX_HORSES),
-    horse("ar_lane_gap", Kind::F32, MAX_HORSES),
-    horse("ar_lane_gap_abs", Kind::F32, MAX_HORSES),
-    horse("ar_speed_gap", Kind::F32, MAX_HORSES),
-    horse("ar_speed_gap_abs", Kind::F32, MAX_HORSES),
+    // ai.around (AroundTable), indexed by the other horse. Its gaps (distance, lane and speed, signed and absolute)
+    // are not stored: race_state.glsl computes them where read from the scan-view snapshot, as PreUpdate does for
+    // every horse in every frame (they were 6 * 18 * 18 planes, and most of PreUpdate's writes).
     horse("ar_cf_time", Kind::F32, MAX_HORSES),
     horse("ar_back", Kind::U32, 1),
     horse("ar_others", Kind::U32, 1),
@@ -278,6 +279,8 @@ pub const FIELDS: &[FieldSpec] = &[
     // parameter's entries in their list order (the only order apply_modifier and update_modifiers depend on).
     // flags: 1 Set (else Add), 2 one-time, 4 time-infinite. Entries past mod_count are 0.
     horse("mod_count", Kind::I32, 1),
+    // Bit p set iff the pool has an entry of parameter p: a lookup of an absent parameter (most of them) is one read.
+    horse("mod_mask", Kind::U32, 1),
     horse("mod_param", Kind::I32, MAX_MODIFIERS),
     horse("mod_flags", Kind::U32, MAX_MODIFIERS),
     horse("mod_time", Kind::F32, MAX_MODIFIERS),

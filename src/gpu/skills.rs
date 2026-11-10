@@ -13,7 +13,7 @@ use crate::sim::race::Race;
 use crate::sim::skill::ability::SkillAbilityAdditionalActivate;
 use crate::sim::skill::trigger::kind::SkillTriggerKind as K;
 use crate::sim::skill::trigger::window::{DistanceInit, calc_final_corner_distance};
-use crate::sim::skill::trigger::{SkillTrigger, SkillTriggerCollection};
+use crate::sim::skill::trigger::{NO_SENTINEL, SkillTrigger, SkillTriggerCollection, fixed_truth};
 use crate::sim::skill::{SkillDetailRef, tag_ids, value};
 
 pub use crate::sim::skill::ability::ModifierHandle;
@@ -272,7 +272,7 @@ fn kind_words(race: &Race, b: &mut B, kind: &K) -> (u32, [u32; 3], Vec<u32>) {
 const KIND_STATE_NAMES: &[&str] = &["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9"];
 
 /// The terms of a collection: program records and state. Returns (first term, count, flags).
-fn pack_collection(race: &Race, b: &mut B, arena: &[SkillTrigger], c: &SkillTriggerCollection, label: &str) -> (u32, u32, u32) {
+fn pack_collection(race: &Race, owner: usize, b: &mut B, arena: &[SkillTrigger], c: &SkillTriggerCollection, label: &str) -> (u32, u32, u32) {
     let SkillTriggerCollection::Collection { start, len, any_empty_group, has_lot_other, .. } = *c else { return (0, 0, 0) };
     let first = b.prog(len * PT_WORDS);
     for k in 0..len {
@@ -295,6 +295,7 @@ fn pack_collection(race: &Race, b: &mut B, arena: &[SkillTrigger], c: &SkillTrig
         b.p[r + PT_P0 as usize] = p[0];
         b.p[r + PT_P1 as usize] = p[1];
         b.p[r + PT_P2 as usize] = p[2];
+        b.p[r + PT_FIXED as usize] = fixed_truth(race, owner, t).map_or(0, |v| if v { 1 } else { 2 });
     }
     (first, len, 1 | (any_empty_group as u32) << 1 | (has_lot_other as u32) << 2)
 }
@@ -404,6 +405,13 @@ fn build(race: &Race, labels: bool) -> SkillPack {
         ] {
             b.p[ph + k as usize] = v;
         }
+        for (priority, at_field, count_field) in [(1, PH_PRIO1, PH_PRIO1_COUNT), (0, PH_PRIO0, PH_PRIO0_COUNT)] {
+            let list: Vec<u32> = (0..ns as u32).filter(|&s| sm.skills[s as usize].priority == priority).collect();
+            let at = b.prog(list.len() as u32);
+            b.p[at as usize..at as usize + list.len()].copy_from_slice(&list);
+            b.p[ph + at_field as usize] = at;
+            b.p[ph + count_field as usize] = list.len() as u32;
+        }
         for (s, base) in sm.skills.iter().enumerate() {
             let ps = (skills + s as u32 * PS_WORDS) as usize;
             let m = &base.skill_master;
@@ -423,7 +431,31 @@ fn build(race: &Race, labels: bool) -> SkillPack {
                 det_at[d] = pd;
                 let pd = pd as usize;
                 let dl = b.lab(format_args!("{sl} d{d}"));
-                let ad = b.state(&dl, &["is_activated", "left_time", "cool_down_time", "need_pre", "increment_count", "additional_time"]);
+                let ad = b.state(
+                    &dl,
+                    &[
+                        "is_activated",
+                        "left_time",
+                        "cool_down_time",
+                        "need_pre",
+                        "increment_count",
+                        "additional_time",
+                        "pre_wake_phase",
+                        "pre_wake_distance",
+                        "pre_wake_sentinel",
+                        "main_wake_phase",
+                        "main_wake_distance",
+                        "main_wake_sentinel",
+                    ],
+                );
+                // The CPU's wakes, the sentinel as an index in the collection (NOW for an empty collection).
+                let wake = |c: &SkillTriggerCollection| match *c {
+                    SkillTriggerCollection::Collection { start, wake, .. } => {
+                        (wake.phase, wake.distance, if wake.sentinel == NO_SENTINEL { NO_SENTINEL } else { wake.sentinel - start })
+                    }
+                    SkillTriggerCollection::Null => (i32::MIN, f32::NEG_INFINITY, NO_SENTINEL),
+                };
+                let (pre_wake, main_wake) = (wake(&det.pre_trigger), wake(&det.trigger));
                 for (k, v) in [
                     (AD_IS_ACTIVATED, det.is_activated as u32),
                     (AD_LEFT_TIME, f(det.left_time)),
@@ -431,12 +463,18 @@ fn build(race: &Race, labels: bool) -> SkillPack {
                     (AD_NEED_PRE, det.is_need_pre_trigger_check as u32),
                     (AD_INCREMENT_COUNT, det.time.increment_count as u32),
                     (AD_ADDITIONAL_TIME, f(det.time.additional_ability_time)),
+                    (AD_PRE_WAKE_PHASE, pre_wake.0 as u32),
+                    (AD_PRE_WAKE_DISTANCE, f(pre_wake.1)),
+                    (AD_PRE_WAKE_SENTINEL, pre_wake.2),
+                    (AD_MAIN_WAKE_PHASE, main_wake.0 as u32),
+                    (AD_MAIN_WAKE_DISTANCE, f(main_wake.1)),
+                    (AD_MAIN_WAKE_SENTINEL, main_wake.2),
                 ] {
                     b.s[(ad + k) as usize] = v;
                 }
                 let (pre_l, cond_l) = (b.lab(format_args!("{dl} pre")), b.lab(format_args!("{dl} cond")));
-                let (pre, pre_n, pre_f) = pack_collection(race, &mut b, &sm.triggers, &det.pre_trigger, &pre_l);
-                let (main, main_n, main_f) = pack_collection(race, &mut b, &sm.triggers, &det.trigger, &cond_l);
+                let (pre, pre_n, pre_f) = pack_collection(race, i, &mut b, &sm.triggers, &det.pre_trigger, &pre_l);
+                let (main, main_n, main_f) = pack_collection(race, i, &mut b, &sm.triggers, &det.trigger, &cond_l);
                 let t = &det.time;
                 let time_table: Vec<(f32, f32)> = match t.usage {
                     2 => vec![

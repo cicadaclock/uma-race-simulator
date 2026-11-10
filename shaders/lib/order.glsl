@@ -8,13 +8,13 @@
 
 void update_horse_order() {
     int n = r_num_horses();
-    for (int k = 0; k < n; k++) sort_h[k] = r_order_horse(uint(k));
+    for (int k = 0; k < n; k++) sort_h_put(k, r_order_horse(uint(k)));
     sort_mode = SORT_CUR_ORDER;
     if (!intro_sort(n)) set_r_gpu_fault(r_gpu_fault() | 1u);
     for (int o = 0; o < n; o++) {
-        set_r_order_horse(uint(o), sort_h[o]);
-        set_r_order_distance(uint(o), h_distance(uint(sort_h[o])));
-        uint h = uint(sort_h[o]);
+        set_r_order_horse(uint(o), sort_h_at(o));
+        set_r_order_distance(uint(o), h_distance(uint(sort_h_at(o))));
+        uint h = uint(sort_h_at(o));
         set_h_prev_order(h, h_cur_order(h));
         set_h_cur_order(h, o);
     }

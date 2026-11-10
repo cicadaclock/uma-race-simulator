@@ -22,4 +22,5 @@ void main() {
     if (r_race_done()) return;  // the race ended in an earlier step
     field_stage(pc.dt);
     if (transcend_fault) set_r_gpu_fault(r_gpu_fault() | 32u);
+    if (exact_unsettled) set_r_gpu_fault(r_gpu_fault() | FAULT_EXACT);
 }

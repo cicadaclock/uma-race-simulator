@@ -99,6 +99,16 @@ bool near32(float q, float g) {
 
 const int REFINE_STEPS = 12;
 
+// Set when a refinement that cannot fail on a device within Vulkan's precision does not settle (the result is then
+// wrong). Each stage kernel turns it into a gpu_fault (FAULT_EXACT).
+bool exact_unsettled = false;
+const uint FAULT_EXACT = 1024u;
+
+// 1 + 2^-52. Multiplying an f64 guess by it before rounding to f32 keeps the compiler from narrowing
+// float(double(a) / double(b)) to the f32 division (or the f32 square root), which IEEE arithmetic allows and AMD's
+// compiler does; the device's f32 division and root are far off for subnormals.
+#define F64_NOT_NARROWED uint64BitsToDouble(0x3ff0000000000001UL)
+
 bool div_rn32_fma(float a, float b, inout float q) {
     for (int i = 0; i < REFINE_STEPS; i++) {
         float qu = next_up32(q), qd = next_down32(q);
@@ -141,12 +151,17 @@ float div_rn32_from(float a, float b, float q) {
         float r = q;
         if (div_rn32_fma(a, b, r)) return r;
     }
-    // Everything else: from the guess if it is near the correctly rounded f64 quotient, else from that (within an
-    // ulp; the hardware guess can be far off, e.g. for subnormals).
-    float g = float(div_rn64(double(a), double(b)));
-    if (!is_finite32(g)) return g;  // overflow
+    // Everything else from exact f64 residuals, starting from the guess if it is near the device's f64 quotient, else
+    // from that. The f64 quotient of two f32 values is a normal f64 (2^-277 to 2^277), so even a division only as
+    // good as single precision puts it within a few f32 ulps of the result (the hardware f32 guess can be far off,
+    // e.g. for subnormals). Overflow is decided exactly first: |a / b| >= 2^128 - 2^103, the halfway point above
+    // FLT_MAX, which ties to infinity; that bound times |b| has 49 significant bits.
+    double da = double(a), db = double(b);
+    if (abs(da) >= uint64BitsToDouble(0x47EFFFFFF0000000UL) * abs(db)) return signed32(neg, 0x7f800000u);
+    float g = float((da / db) * F64_NOT_NARROWED);
+    if (!is_finite32(g)) g = signed32(neg, 0x7f7fffffu);
     if (!near32(q, g)) q = g;
-    div_rn32_f64(a, b, q);
+    if (!div_rn32_f64(a, b, q)) exact_unsettled = true;
     return is_zero32(q) ? signed32(neg, 0u) : q;  // underflow to zero keeps the quotient's sign
 }
 float div_rn32(float a, float b) { return div_rn32_from(a, b, a / b); }
@@ -231,30 +246,31 @@ double div_rn64_subnormal(double ma, double mb, double q, int k) {
     return uint64BitsToDouble(uint64_t(n));  // n = 2^52 is the smallest normal
 }
 
-// Finite nonzero a, b anywhere in range: divide the significands, then scale by the exponent difference.
-double div_rn64_scaled(double a, double b) {
-    bool neg = sign_bit64(a) != sign_bit64(b);
-    int ka, kb;
-    double ma = abs(frexp1_64(a, ka)), mb = abs(frexp1_64(b, kb));
-    double q = div_rn64_core(ma, mb, ma / mb);  // in [0.5, 2]
-    int k = ka - kb;
-    int e = int(exp_field64(q)) - 1023 + k;  // exponent of the result
-    double r;
-    if (e > 1023) r = uint64BitsToDouble(0x7ff0000000000000UL);
-    else if (e >= -1022) {
-        int h = k / 2;  // two exact power-of-two steps, each in range
-        r = (q * pow2_64(h)) * pow2_64(k - h);
-    } else r = div_rn64_subnormal(ma, mb, q, k);
-    return neg ? neg_bits64(r) : r;
-}
-
-// Rust `a / b` on f64, refined from the guess q. Exact for all inputs.
+// Rust `a / b` on f64, refined from the guess q. Exact for all inputs. In the refine range directly; otherwise the
+// significands are divided and the quotient scaled by the exponent difference. Both go through one div_rn64_core,
+// since every call site is a copy.
 double div_rn64_from(double a, double b, double q) {
     if (!is_finite64(a) || !is_finite64(b) || is_zero64(a) || is_zero64(b)) return div_special64(a, b);
-    if (in_refine_range64(a) && in_refine_range64(b) && in_refine_range64(q) && sign_bit64(q) == (sign_bit64(a) != sign_bit64(b))) {
-        return div_rn64_core(a, b, q);
+    bool neg = sign_bit64(a) != sign_bit64(b);
+    bool direct = in_refine_range64(a) && in_refine_range64(b) && in_refine_range64(q) && sign_bit64(q) == neg;
+    int ka = 0, kb = 0;
+    double x = a, y = b, g = q;
+    if (!direct) {
+        x = abs(frexp1_64(a, ka));
+        y = abs(frexp1_64(b, kb));
+        g = x / y;
     }
-    return div_rn64_scaled(a, b);
+    double r = div_rn64_core(x, y, g);  // the significands' quotient is in [0.5, 2]
+    if (direct) return r;
+    int k = ka - kb;
+    int e = int(exp_field64(r)) - 1023 + k;  // exponent of the result
+    double s;
+    if (e > 1023) s = uint64BitsToDouble(0x7ff0000000000000UL);
+    else if (e >= -1022) {
+        int h = k / 2;  // two exact power-of-two steps, each in range
+        s = (r * pow2_64(h)) * pow2_64(k - h);
+    } else s = div_rn64_subnormal(x, y, r, k);
+    return neg ? neg_bits64(s) : s;
 }
 double div_rn64(double a, double b) { return div_rn64_from(a, b, a / b); }
 
@@ -298,9 +314,11 @@ float sqrt_rn32_from(float x, float s) {
         float r = s;
         if (sqrt_rn32_fma(x, r)) return r;
     }
-    float g = float(sqrt_rn64(double(x)));
+    // From the device's f64 root (of a normal f64, so within a few f32 ulps even at single precision) if the
+    // guess is not near it, then exact f64 midpoint tests.
+    float g = float(sqrt(double(x)) * F64_NOT_NARROWED);
     if (!near32(s, g)) s = g;
-    sqrt_rn32_f64(x, s);
+    if (!sqrt_rn32_f64(x, s)) exact_unsettled = true;
     return s;
 }
 float sqrt_rn32(float x) { return sqrt_rn32_from(x, sqrt(x)); }
@@ -329,14 +347,20 @@ double sqrt_rn64_core(double x, double s) {
 // into m * 2^2j with m in [1, 4), and sqrt(m) * 2^j is exact (the root of any positive double is normal).
 double sqrt_rn64_from(double x, double s) {
     if (is_nan64(x) || is_zero64(x) || sign_bit64(x) || !is_finite64(x)) return sqrt_special64(x);
-    if (in_refine_range64(x) && in_refine_range64(s) && !sign_bit64(s)) return sqrt_rn64_core(x, s);
-    int k;
-    double m = frexp1_64(x, k);
-    if ((k & 1) != 0) {
-        m = m * 2.0lf;
-        k = k - 1;
+    // One sqrt_rn64_core for both cases (every call site is a copy).
+    bool direct = in_refine_range64(x) && in_refine_range64(s) && !sign_bit64(s);
+    int k = 0;
+    double m = x, g = s;
+    if (!direct) {
+        m = frexp1_64(x, k);
+        if ((k & 1) != 0) {
+            m = m * 2.0lf;
+            k = k - 1;
+        }
+        g = sqrt(m);
     }
-    return sqrt_rn64_core(m, sqrt(m)) * pow2_64(k / 2);
+    double r = sqrt_rn64_core(m, g);
+    return direct ? r : r * pow2_64(k / 2);
 }
 double sqrt_rn64(double x) { return sqrt_rn64_from(x, sqrt(x)); }
 

@@ -208,12 +208,7 @@ pub fn pack(race: &Race) -> LaneState {
         // Columns past the last horse are never read; the CPU's AVX2 scan writes them eight at a time, the GPU not.
         let col = |c: &[f32], k: usize| if k < n { c[k] } else { 0.0 };
         for k in 0..MAX_HORSES as usize {
-            s.f32(H_AR_DISTANCE_GAP.horse_k(h, k), col(&t.distance_gap.0, k));
-            s.f32(H_AR_DISTANCE_GAP_ABS.horse_k(h, k), col(&t.distance_gap_abs.0, k));
-            s.f32(H_AR_LANE_GAP.horse_k(h, k), col(&t.lane_gap.0, k));
-            s.f32(H_AR_LANE_GAP_ABS.horse_k(h, k), col(&t.lane_gap_abs.0, k));
-            s.f32(H_AR_SPEED_GAP.horse_k(h, k), col(&t.speed_gap.0, k));
-            s.f32(H_AR_SPEED_GAP_ABS.horse_k(h, k), col(&t.speed_gap_abs.0, k));
+            // The gaps are computed where read (layout_spec); the scan-view snapshot is packed.
             s.f32(H_AR_CF_TIME.horse_k(h, k), col(&t.compete_fight_candidate_continue_time.0, k));
         }
         s.u32(H_AR_BACK.horse(h), t.back);
@@ -739,6 +734,7 @@ fn pack_modifiers(s: &mut LaneState, h: usize, r: &SkillModifierReceiver) {
     }
     assert!(pool.len() <= MAX_MODIFIERS as usize, "{} modifiers: raise MAX_MODIFIERS", pool.len());
     s.i32(H_MOD_COUNT.horse(h), pool.len() as i32);
+    s.u32(H_MOD_MASK.horse(h), pool.iter().fold(0u32, |m, e| m | 1 << e.0));
     for k in 0..MAX_MODIFIERS as usize {
         let e = pool.get(k);
         s.i32(H_MOD_PARAM.horse_k(h, k), e.map_or(0, |e| e.0));

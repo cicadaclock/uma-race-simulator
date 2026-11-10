@@ -7,7 +7,7 @@
 #define COURSE_BINDING 2
 #endif
 
-layout(std430, binding = COURSE_BINDING) readonly buffer Course { uint crs[]; };
+layout(std430, binding = COURSE_BINDING) restrict readonly buffer Course { uint crs[]; };
 
 float crs_f(uint at) { return uintBitsToFloat(crs[at]); }
 

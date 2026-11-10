@@ -40,12 +40,19 @@ void mod_put(uint h, uint k, Modifier m) {
 }
 const Modifier MOD_EMPTY = Modifier(0, 0u, 0.0, 0.0, 0u, 0u);
 
-// Removes entry k, keeping the order, and clears the freed slot.
+// Whether the pool has an entry of parameter t (mod_mask).
+bool mod_present(uint h, int t) { return (h_mod_mask(h) & (1u << uint(t))) != 0u; }
+
+// Removes entry k, keeping the order, and clears the freed slot. Its parameter leaves mod_mask unless a neighbour
+// (the pool is ordered by parameter) has it too.
 void mod_remove_at(uint h, uint k) {
     uint n = uint(h_mod_count(h));
+    int p = h_mod_param(h, k);
+    bool kept = (k > 0u && h_mod_param(h, k - 1u) == p) || (k + 1u < n && h_mod_param(h, k + 1u) == p);
     for (uint j = k; j + 1u < n; j++) mod_put(h, j, mod_get(h, j + 1u));
     mod_put(h, n - 1u, MOD_EMPTY);
     set_h_mod_count(h, int(n) - 1);
+    if (!kept) set_h_mod_mask(h, h_mod_mask(h) & ~(1u << uint(p)));
 }
 
 // SkillModifierReceiver::add_modifier: after the parameter's last entry.
@@ -60,33 +67,37 @@ void add_modifier(uint h, Modifier m) {
     for (uint j = n; j > at; j--) mod_put(h, j, mod_get(h, j - 1u));
     mod_put(h, at, m);
     set_h_mod_count(h, int(n) + 1);
+    set_h_mod_mask(h, h_mod_mask(h) | (1u << uint(m.param)));
 }
 
-bool has_modifier(uint h, int t) {
-    for (uint k = 0u; k < uint(h_mod_count(h)); k++) {
-        if (h_mod_param(h, k) == t) return true;
-    }
-    return false;
-}
+bool has_modifier(uint h, int t) { return mod_present(h, t); }
 
-// Folds the parameter's modifiers over `value` in list order: Add adds, Set replaces.
+// Folds the parameter's modifiers over `value` in list order: Add adds, Set replaces. The pool is ordered by
+// parameter, so the scan stops past t's entries.
 float apply_modifier(uint h, int t, float value) {
+    if (!mod_present(h, t)) return value;
     for (uint k = 0u; k < uint(h_mod_count(h)); k++) {
-        if (h_mod_param(h, k) != t) continue;
+        int p = h_mod_param(h, k);
+        if (p > t) break;
+        if (p != t) continue;
         value = (h_mod_flags(h, k) & MOD_SET) != 0u ? h_mod_value(h, k) : value + h_mod_value(h, k);
     }
     return value;
 }
 
 bool apply_modifier_bool(uint h, int t, bool value) {
+    if (!mod_present(h, t)) return value;
     for (uint k = 0u; k < uint(h_mod_count(h)); k++) {
-        if (h_mod_param(h, k) != t) continue;
+        int p = h_mod_param(h, k);
+        if (p > t) break;
+        if (p != t) continue;
         if ((h_mod_flags(h, k) & MOD_SET) != 0u) value = !mathf_approximately(h_mod_value(h, k), 0.0);
     }
     return value;
 }
 
 void remove_modifier(uint h, int t) {
+    if (!mod_present(h, t)) return;
     uint k = 0u;
     while (k < uint(h_mod_count(h))) {
         if (h_mod_param(h, k) == t) mod_remove_at(h, k);
@@ -96,6 +107,7 @@ void remove_modifier(uint h, int t) {
 
 // SkillParamModifier::add_ability_time on the parameter's first entry with this id.
 void add_ability_time(uint h, int t, uint id_lo, uint id_hi, float extra) {
+    if (!mod_present(h, t)) return;
     for (uint k = 0u; k < uint(h_mod_count(h)); k++) {
         if (h_mod_param(h, k) != t || h_mod_id_lo(h, k) != id_lo || h_mod_id_hi(h, k) != id_hi) continue;
         uint f = h_mod_flags(h, k);

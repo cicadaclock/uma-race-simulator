@@ -7,6 +7,8 @@
 #define COURSE_BINDING 2
 #define NET_RANDOM_IN_STATE
 #define SORT_CAP 104
+// The introsort and the last spurt's candidates in scratch planes (last_spurt.glsl).
+#define SORT_SCRATCH 0u
 #include "exact.glsl"
 #include "race_state.glsl"
 #include "net_random.glsl"
@@ -37,4 +39,6 @@ void main() {
     if (r_race_done()) return;  // the race ended in an earlier step
     update_horses_stage(pc.dt);
     if (transcend_fault) gpu_fault(FAULT_TRANSCEND);
+    if (exact_unsettled) set_r_gpu_fault(r_gpu_fault() | FAULT_EXACT);
+    if (skills_out_of_range) set_r_gpu_fault(r_gpu_fault() | FAULT_SKILLS);
 }

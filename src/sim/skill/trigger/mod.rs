@@ -52,7 +52,8 @@ pub struct Wake {
     pub sentinel: u32,
 }
 
-const NO_SENTINEL: u32 = u32::MAX;
+/// `Wake::sentinel` when there is none.
+pub const NO_SENTINEL: u32 = u32::MAX;
 
 impl Wake {
     const NOW: Wake = Wake { phase: i32::MIN, distance: f32::NEG_INFINITY, sentinel: NO_SENTINEL };
@@ -574,6 +575,19 @@ fn term_wake(race: &Race, owner: usize, t: &SkillTrigger) -> Option<Wake> {
         },
         _ => Wake::NOW,
     })
+}
+
+/// For a term on a fact fixed from the start (the kinds `term_wake` wakes now or never), whether it holds; `None`
+/// for any other term. For the GPU (`gpu::skills`), which keeps the CPU's wakes and reads this instead of the value.
+pub fn fixed_truth(race: &Race, owner: usize, t: &SkillTrigger) -> Option<bool> {
+    use SkillTriggerKind as K;
+    match t.kind {
+        K::CourseCornerCount | K::Grade | K::RaceId | K::Time | K::CourseDistance | K::IsDirtGrade | K::GateNumber
+        | K::PostNumber | K::BaseSpeed | K::BaseStamina | K::BasePower | K::BaseGuts | K::BaseWiz | K::GroundType
+        | K::GroundCondition | K::CourseRotation | K::CourseDistanceType | K::Weather | K::Season | K::RaceTrackId
+        | K::RunningStyle | K::Motivation | K::Popularity | K::Latched(_) => Some(check_value(value_lh(race, owner, &t.kind), t.op, t.value_rh)),
+        _ => None,
+    }
 }
 
 /// The collection's wake from its terms' current state (`None` if any term is impure).

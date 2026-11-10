@@ -12,8 +12,8 @@
 #define SKILL_STATE_BINDING 4
 #endif
 
-layout(std430, binding = SKILL_PROGRAM_BINDING) readonly buffer SkillProgram { uint skp[]; };
-layout(std430, binding = SKILL_STATE_BINDING) buffer SkillState { uint sks[]; };
+layout(std430, binding = SKILL_PROGRAM_BINDING) restrict readonly buffer SkillProgram { uint skp[]; };
+layout(std430, binding = SKILL_STATE_BINDING) restrict buffer SkillState { uint sks[]; };
 
 const uint FAULT_SKILLS = 256u;
 
@@ -21,42 +21,43 @@ uint sk_base;         // r_skill_base(), set by skills_begin()
 uint sk_state_words;  // this race's state size
 
 // Every access is bounds-checked: a bad offset faults instead of reading another race's words.
+// Out of range reads and writes of the program or the state set skills_out_of_range, which each kernel turns into
+// a gpu_fault (FAULT_SKILLS) at its end: no store in the accessors, so the compiler may issue their reads together.
+bool skills_out_of_range = false;
+
 uint P(uint w) {
-    if (sk_base + w >= uint(skp.length())) {
-        gpu_fault(FAULT_SKILLS);
-        return 0u;
-    }
-    return skp[sk_base + w];
+    uint i = sk_base + w;
+    bool bad = i >= uint(skp.length());
+    skills_out_of_range = skills_out_of_range || bad;
+    return bad ? 0u : skp[bad ? 0u : i];  // the read stays in range even if the compiler makes it unconditional
 }
 int Pi(uint w) { return int(P(w)); }
 float Pf(uint w) { return uintBitsToFloat(P(w)); }
 uint S(uint w) {
-    if (w >= sk_state_words) {
-        gpu_fault(FAULT_SKILLS);
-        return 0u;
-    }
-    return sks[w * st_lanes + st_lane];
+    bool bad = w >= sk_state_words;
+    skills_out_of_range = skills_out_of_range || bad;
+    return bad ? 0u : sks[(bad ? 0u : w) * st_lanes + st_lane];
 }
 int Si(uint w) { return int(S(w)); }
 float Sf(uint w) { return uintBitsToFloat(S(w)); }
 bool Sb(uint w) { return S(w) != 0u; }
 void Sset(uint w, uint v) {
-    if (w >= sk_state_words) {
-        gpu_fault(FAULT_SKILLS);
-        return;
-    }
-    sks[w * st_lanes + st_lane] = v;
+    bool bad = w >= sk_state_words;
+    skills_out_of_range = skills_out_of_range || bad;
+    if (!bad) sks[w * st_lanes + st_lane] = v;
 }
 void Sseti(uint w, int v) { Sset(w, uint(v)); }
 void Ssetf(uint w, float v) { Sset(w, floatBitsToUint(v)); }
 void Ssetb(uint w, bool v) { Sset(w, v ? 1u : 0u); }
 
-void skills_begin() {
-    sk_base = r_skill_base();
+void skills_begin_at(uint base) {
+    sk_base = base;
     sk_state_words = 0xffffffffu;
     sk_state_words = P(PR_STATE_WORDS);
     if ((P(PR_FLAGS) & 1u) != 0u) gpu_fault(FAULT_SKILLS);
 }
+
+void skills_begin() { skills_begin_at(r_skill_base()); }
 
 // ---- records
 

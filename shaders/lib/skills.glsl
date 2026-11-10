@@ -512,36 +512,177 @@ bool trigger_update(uint owner, uint s, uint pt, bool keeps, float dt, bool rese
     return act;
 }
 
+// ---- wakes (trigger::Wake): when a collection of pure terms is certainly false. Kept per collection in its
+// detail's state: phase, distance, sentinel (a term index, or NO_SENTINEL). Computed as the CPU does after each
+// update, so the CPU's and the GPU's wakes are the same at every frame.
+
+#ifdef SKILLS_PROBE
+// gpu_bench --profile: SkillsSecond cut short, to split its time: the walk over the skills only (1), or the walk
+// and the dormancy tests (2). The count keeps the cut work from being optimized away (the probe kernel stores it).
+// (Cutting the updates themselves short is no use: without the wake recompute every collection stays awake.)
+uint probe_count = 0u;
+#endif
+
+const uint NO_SENTINEL = 0xffffffffu;
+const int I32_MIN = int(0x80000000u), I32_MAX = 0x7fffffff;
+#define F32_INF uintBitsToFloat(0x7f800000u)
+
+// Rust's f32::max / min (a NaN loses).
+float rmax(float a, float b) { return is_nan32(a) ? b : (is_nan32(b) ? a : (a > b ? a : b)); }
+float rmin(float a, float b) { return is_nan32(a) ? b : (is_nan32(b) ? a : (a < b ? a : b)); }
+
+// Below the wake's phase or distance (the sentinel is tested by collection_update).
+bool collection_asleep(uint owner, uint wake) {
+    return h_phase(owner) < Si(wake) || h_distance(owner) < Sf(wake + 1u);
+}
+
+// `lh op rh` for an lh that only grows: true from `from` on (I32_MIN: now); false: never again.
+bool growing_from(int lh, uint op, int rh, out int from) {
+    from = I32_MIN;
+    if (op == 0u) {
+        if (lh > rh) return false;
+        from = rh;
+    } else if (op == 3u) {
+        from = rh;
+    } else if (op == 2u) {
+        from = rh == I32_MAX ? I32_MAX : rh + 1;
+    } else if (op == 4u) {
+        if (lh >= rh) return false;
+    } else if (op == 5u) {
+        if (lh > rh) return false;
+    }
+    return true;
+}
+
+// trigger::term_wake: the term's wake (phase, distance) from its state now; false for an impure term.
+bool term_wake(uint owner, uint pt, uint st, out int wp, out float wd) {
+    wp = I32_MIN;
+    wd = -F32_INF;
+    if (!term_is_pure(pt, st)) return false;
+    uint kind = P(pt + PT_KIND), op = P(pt + PT_OP), fixed_fact = P(pt + PT_FIXED);
+    int rh = Pi(pt + PT_RH);
+    bool never = false;
+    if (fixed_fact != 0u) {
+        never = fixed_fact == 2u;
+    } else if (kind == K_RANDOM_LOT) {
+        never = !Sb(st + 1u);
+    } else if (kind == K_NULL) {
+        never = true;
+    } else if (kind == K_PHASE) {
+        int from;
+        never = !growing_from(h_phase(owner), op, rh, from);
+        wp = from;
+    } else if (kind == K_HORSE_DISTANCE_RATE) {
+        int from;
+        never = !growing_from(f32_to_i32(h_distance(owner)), op, rh, from);
+        wd = float(from);
+    } else if (kind == K_HORSE_REMAIN_DISTANCE) {
+        int cd = r_course_distance(), f = floor_to_int(h_distance(owner)), at = cd - rh;
+        int from = I32_MIN;
+        if (op == 5u) from = at;
+        else if (op == 4u) from = at + 1;
+        else if (op == 0u) { never = f > at; from = at; }
+        else if (op == 3u) never = f > at;
+        else if (op == 2u) never = f >= at;
+        if (from != I32_MIN) wd = float(from);
+    } else if (kind == K_DISTANCE) {
+        never = !(Sb(st + 3u) && Sb(st + 4u)) || h_distance(owner) > Sf(st + 2u);
+        wd = Sf(st + 1u);
+    } else if (kind == K_ALL_CORNER_RANDOM) {
+        uint n = S(st + 1u);
+        never = n == 0u || h_distance(owner) > Sf(st + 4u + 2u * (n - 1u));
+        if (n > 0u) wd = Sf(st + 3u);
+    }
+    if (never) {
+        wp = I32_MAX;
+        wd = F32_INF;
+    }
+    return true;
+}
+
 // collection_update: OR of AND-groups, left to right. Pure terms after a failed term of the group are skipped (as
-// the CPU does), unless a term is random_lot_other_activate (which reads the others' last values).
-bool collection_update(uint owner, uint s, uint first, uint count, uint flags, float dt, bool reserved) {
+// the CPU does), unless a term is random_lot_other_activate (which reads the others' last values). An asleep
+// collection (below its wake, or its sentinel term false) is false and left as it is; otherwise its wake is
+// recomputed after the update. The sentinel is tested by the same loop (iteration -1), so trigger_update and the
+// term checks behind it stay inlined once.
+bool collection_update(uint owner, uint s, uint first, uint count, uint flags, uint wake, float dt, bool reserved) {
     if ((flags & 1u) == 0u) return false;
+    if (!reserved && collection_asleep(owner, wake)) return false;
     bool any_empty = (flags & 2u) != 0u, lot_other = (flags & 4u) != 0u;
+    uint sentinel = S(wake + 2u);
     bool any = any_empty;
     uint start = 0u;
     bool group_failed = false;
-    for (uint k = 0u; k < count; k++) {
+    int first_failed = -1;
+    for (int it = !reserved && sentinel != NO_SENTINEL ? -1 : 0; it < int(count); it++) {
+        bool probe = it < 0;
+        uint k = probe ? sentinel : uint(it);
         uint pt = first + k * PT_WORDS;
         uint g = P(pt + PT_GROUP);
-        if (P(first + start * PT_WORDS + PT_GROUP) != g) {
+        if (!probe && P(first + start * PT_WORDS + PT_GROUP) != g) {
             if (!group_failed) any = true;
             start = k;
             group_failed = false;
         }
         uint st = P(pt + PT_STATE);
-        if (group_failed && !lot_other && term_is_pure(pt, st)) continue;
+        if (!probe && group_failed && !lot_other && term_is_pure(pt, st)) continue;
         bool others = false;
-        if (P(pt + PT_KIND) == K_RANDOM_LOT_OTHER_ACTIVATE) {
+        if (!probe && P(pt + PT_KIND) == K_RANDOM_LOT_OTHER_ACTIVATE) {
             others = true;
             for (uint j = start; j < count && P(first + j * PT_WORDS + PT_GROUP) == g; j++) {
                 if (j != k && !Sb(P(first + j * PT_WORDS + PT_STATE))) others = false;
             }
         }
-        bool keeps = lot_other || P(pt + PT_KIND) == K_CHANGE_ORDER;
-        bool act = trigger_update(owner, s, pt, keeps, dt, reserved, others);
-        if (!act) group_failed = true;
+        bool keeps = !probe && (lot_other || P(pt + PT_KIND) == K_CHANGE_ORDER);
+        bool act = trigger_update(owner, s, pt, keeps, dt, !probe && reserved, others);
+        if (probe) {
+            // The sentinel (a pure term) is still false: asleep.
+            if (!act) return false;
+            continue;
+        }
+        if (!act) {
+            group_failed = true;
+            if (first_failed < 0) first_failed = int(k);
+        }
     }
     if (count > 0u && !group_failed) any = true;
+    // The new wake: trigger::collection_wake (each group's latest threshold, the earliest group's), with the first
+    // failed term as the sentinel when there is one group; now if a term is impure or the collection can be true.
+    bool pure = true;
+    int wp = I32_MAX, gp = I32_MIN;
+    float wd = F32_INF, gd = -F32_INF;
+    for (uint k = 0u; k < count; k++) {
+        uint pt = first + k * PT_WORDS;
+        if (k > 0u && P(pt + PT_GROUP) != P(pt - PT_WORDS + PT_GROUP)) {
+            wp = min(wp, gp);
+            wd = rmin(wd, gd);
+            gp = I32_MIN;
+            gd = -F32_INF;
+        }
+        int tp;
+        float td;
+        if (!term_wake(owner, pt, P(pt + PT_STATE), tp, td)) {
+            pure = false;
+            break;
+        }
+        gp = max(gp, tp);
+        gd = rmax(gd, td);
+    }
+    if (count > 0u) {
+        wp = min(wp, gp);
+        wd = rmin(wd, gd);
+    }
+    uint ns = NO_SENTINEL;
+    if (pure && !(any || any_empty || lot_other)) {
+        bool one_group = count == 0u || P(first + PT_GROUP) == P(first + (count - 1u) * PT_WORDS + PT_GROUP);
+        if (first_failed >= 0 && one_group) ns = uint(first_failed);
+    } else {
+        wp = I32_MIN;
+        wd = -F32_INF;
+    }
+    Sseti(wake, wp);
+    Ssetf(wake + 1u, wd);
+    Sset(wake + 2u, ns);
     return any;
 }
 
@@ -573,17 +714,24 @@ void push_modifier(uint aa, uint h, int param, bool set_kind, bool one_time, flo
     ability_note_id(aa, lo);
 }
 
-// Targets of an ability (target.rs), into sel[0..n).
-uint sel[MAX_HORSES];
+// Targets of an ability (target.rs), in sel_at(0..sel_n). The lists are in scratch planes rather than private
+// arrays, which the compiler would keep in registers for the whole kernel: the target list, then a temporary one
+// (the distances of type 4, the candidates of types 19 / 20, the random reservation's candidates), then the
+// introsort (SORT_SCRATCH, in the .comp).
+const uint SCR_SEL = 0u, SCR_TMP = MAX_HORSES, SCR_TMP_LEN = 64u;
+uint sel_at(uint k) { return scr_get(SCR_SEL + k); }
+void sel_put(uint k, uint h) { scr_set(SCR_SEL + k, h); }
+uint tmp_at(uint k) { return scr_get(SCR_TMP + k); }
+void tmp_put(uint k, uint v) { scr_set(SCR_TMP + k, v); }
 uint sel_n;
 
 void sel_push(uint h) {
-    if (sel_n < MAX_HORSES) sel[sel_n++] = h;
+    if (sel_n < MAX_HORSES) sel_put(sel_n++, h);
     else gpu_fault(FAULT_SKILLS);
 }
 bool sel_contains(uint h) {
     for (uint k = 0u; k < sel_n; k++) {
-        if (sel[k] == h) return true;
+        if (sel_at(k) == h) return true;
     }
     return false;
 }
@@ -601,24 +749,24 @@ void select_targets(uint owner, int type, int v) {
         // The nearest visible horses in world space, stable by distance.
         int vc = h_visible_horse_count(owner);
         int m = vc < v ? vc : v;
-        float dist[MAX_HORSES];
+        // The distances in the temporary list.
         for (int k = 0; k < m; k++) {
             uint h = uint(h_visible_horses(owner, uint(k)));
             float dx = h_position(owner, 0u) - h_position(h, 0u);
             float dy = h_position(owner, 1u) - h_position(h, 1u);
             float dz = h_position(owner, 2u) - h_position(h, 2u);
             float s = (dy * dy + dx * dx) + dz * dz;
-            dist[sel_n] = float(sqrt_rn64(double(s)));
+            if (sel_n < MAX_HORSES) tmp_put(sel_n, floatBitsToUint(float(sqrt_rn64(double(s)))));
             sel_push(h);
         }
         for (uint i = 1u; i < sel_n; i++) {
-            for (uint j = i; j > 0u && float_compare_to(dist[j - 1u], dist[j]) > 0; j--) {
-                float t = dist[j];
-                dist[j] = dist[j - 1u];
-                dist[j - 1u] = t;
-                uint u = sel[j];
-                sel[j] = sel[j - 1u];
-                sel[j - 1u] = u;
+            for (uint j = i; j > 0u && float_compare_to(uintBitsToFloat(tmp_at(j - 1u)), uintBitsToFloat(tmp_at(j))) > 0; j--) {
+                uint t = tmp_at(j);
+                tmp_put(j, tmp_at(j - 1u));
+                tmp_put(j - 1u, t);
+                uint u = sel_at(j);
+                sel_put(j, sel_at(j - 1u));
+                sel_put(j - 1u, u);
             }
         }
     } else if (type == 5) {
@@ -679,12 +827,12 @@ void select_targets(uint owner, int type, int v) {
         int m = v < cnt ? v : cnt;
         for (int k = 0; k < cnt; k++) {
             uint h = uint(h_near_horses(owner, uint(k)));
-            sort_h[k] = int(h);
-            sort_key[h] = h_ar_lane_gap_abs(owner, h) * 18.0 + h_ar_distance_gap_abs(owner, h);
+            sort_h_put(k, int(h));
+            sort_key_put(int(h), h_ar_lane_gap_abs(owner, h) * 18.0 + h_ar_distance_gap_abs(owner, h));
         }
         sort_mode = SORT_KEY_FLOAT;
         if (!intro_sort(cnt)) gpu_fault(FAULT_SKILLS);
-        for (int k = 0; k < m; k++) sel_push(uint(sort_h[k]));
+        for (int k = 0; k < m; k++) sel_push(uint(sort_h_at(k)));
     } else if (type == 13) {
         sel_push(owner);
         if (h_block_horse(owner) >= 0) sel_push(uint(h_block_horse(owner)));
@@ -711,17 +859,17 @@ void select_targets(uint owner, int type, int v) {
         int o = h_cur_order(owner);
         bool infront = type == 19;
         if (!((infront && o == 0) || (!infront && r_last_order() == o))) {
-            uint cand[MAX_HORSES];
+            // The candidates in the temporary list.
             uint cn = 0u;
             for (int k = 0; k < r_rushed_len(); k++) {
                 uint h = uint(r_rushed_horse(uint(k)));
-                if (infront ? h_cur_order(h) < o : o < h_cur_order(h)) cand[cn++] = h;
+                if ((infront ? h_cur_order(h) < o : o < h_cur_order(h)) && cn < MAX_HORSES) tmp_put(cn++, h);
             }
             int m = int(cn) < v ? int(cn) : v;
             for (int c = 0; c < m; c++) {
                 uint r = uint(race_random_int(0u, int(cn)));
-                sel_push(cand[r]);
-                for (uint j = r; j + 1u < cn; j++) cand[j] = cand[j + 1u];
+                sel_push(tmp_at(r));
+                for (uint j = r; j + 1u < cn; j++) tmp_put(j, tmp_at(j + 1u));
                 cn--;
             }
         }
@@ -751,13 +899,13 @@ void calc_targets(uint owner, uint pa) {
         uint w = 0u;
         int a = team_id(owner);
         for (uint k = 0u; k < sel_n; k++) {
-            uint h = sel[k];
+            uint h = sel_at(k);
             if (apply_modifier_bool(h, MOD_DEBUFF_CANCEL, false)) continue;
             if (h != owner) {
                 int b = team_id(h);
                 if (a != 0 && b != 0 && a == b) continue;
             }
-            sel[w++] = h;
+            sel_put(w++, h);
         }
         sel_n = w;
     }
@@ -854,7 +1002,7 @@ void ability_activate(uint owner, uint det, uint pa, bool is_additional) {
     else if (type == 38) { param = MOD_DEBUFF_CANCEL; set_kind = true; mv = 1.0; }
     if (param < 0) return;
     for (uint k = 0u; k < sel_n; k++) {
-        uint h = sel[k];
+        uint h = sel_at(k);
         if (type == 14 && has_modifier(h, MOD_START_DELAY_FIX)) {
             // The higher StartDelayFix wins.
             if (apply_modifier(h, MOD_START_DELAY_FIX, 0.0) > v) continue;
@@ -1035,7 +1183,8 @@ bool detail_update_trigger_and_activate(uint owner, uint s, uint d, float dt) {
         uint first = P(det + (pre ? PD_PRE : PD_MAIN));
         uint count = P(det + (pre ? PD_PRE_COUNT : PD_MAIN_COUNT));
         uint flags = P(det + (pre ? PD_PRE_FLAGS : PD_MAIN_FLAGS));
-        if (!collection_update(owner, s, first, count, flags, dt, reserved)) return false;
+        uint wake = a + (pre ? AD_PRE_WAKE_PHASE : AD_MAIN_WAKE_PHASE);
+        if (!collection_update(owner, s, first, count, flags, wake, dt, reserved)) return false;
         if (pre) Ssetb(a + AD_NEED_PRE, false);
     }
     detail_activate(owner, s, d);
@@ -1052,9 +1201,49 @@ bool detail_check_cool_down(uint a, float dt) {
     return cd <= 0.0;
 }
 
+// is_dormant: an update would change nothing. No previous-frame details or reserved skills (they change every
+// skill's update), no cooldown, no active detail or detail with its own cooldown, and each detail's next
+// collection (the precondition while it is pending) is empty or below its wake, or the skill is not enabled. A
+// collection whose sentinel decides is left to collection_update, which tests it first.
+// is_dormant's tests on the horse: no previous details to drop and no reserved skills.
+bool skills_quiet(uint owner) {
+    return list_count(P(ph(owner) + PH_PREV_DETAILS)) == 0u && list_count(P(ph(owner) + PH_RESERVED_IDS)) == 0u;
+}
+
+// is_dormant's tests on the skill, for a quiet horse at this phase and distance (they do not change in the skill
+// stages). Every state word it may need is read first, both wakes of each detail included: each read is a trip to
+// memory, a wave has few others to run meanwhile, and reads issued together overlap.
+bool skill_dormant(uint owner, uint s, int phase, float distance) {
+    uint sst = skill_state(owner, s);
+    uint det0 = pd(owner, s, 0u), det1 = pd(owner, s, 1u);
+    uint a0 = P(det0 + PD_STATE), a1 = P(det1 + PD_STATE);
+    float cd = Sf(sst);
+    bool enable = Sb(sst + 1u);
+    bool act0 = Sb(a0 + AD_IS_ACTIVATED), act1 = Sb(a1 + AD_IS_ACTIVATED);
+    bool pre0 = Sb(a0 + AD_NEED_PRE), pre1 = Sb(a1 + AD_NEED_PRE);
+    int pp0 = Si(a0 + AD_PRE_WAKE_PHASE), mp0 = Si(a0 + AD_MAIN_WAKE_PHASE);
+    int pp1 = Si(a1 + AD_PRE_WAKE_PHASE), mp1 = Si(a1 + AD_MAIN_WAKE_PHASE);
+    float pw0 = Sf(a0 + AD_PRE_WAKE_DISTANCE), mw0 = Sf(a0 + AD_MAIN_WAKE_DISTANCE);
+    float pw1 = Sf(a1 + AD_PRE_WAKE_DISTANCE), mw1 = Sf(a1 + AD_MAIN_WAKE_DISTANCE);
+    if (!(cd <= 0.0)) return false;
+    for (uint d = 0u; d < 2u; d++) {
+        uint det = d == 0u ? det0 : det1;
+        if ((d == 0u ? act0 : act1) || P(det + PD_IS_USE_DETAIL_COOL_DOWN) != 0u) return false;
+        if (!enable) continue;
+        bool pre = d == 0u ? pre0 : pre1;
+        if ((P(det + (pre ? PD_PRE_FLAGS : PD_MAIN_FLAGS)) & 1u) == 0u) continue;
+        int wp = pre ? (d == 0u ? pp0 : pp1) : (d == 0u ? mp0 : mp1);
+        float wd = pre ? (d == 0u ? pw0 : pw1) : (d == 0u ? mw0 : mw1);
+        if (!(phase < wp || distance < wd)) return false;  // collection_asleep
+    }
+    return true;
+}
+
 // update_awake_skill: active details run; otherwise the skill cooldown ticks and the first detail whose trigger fires
 // activates. Details with their own cooldown are handled at the end. Written as one loop over (pass, detail) with one
 // call each of detail_update_skill and detail_update_trigger_and_activate, so each is inlined once.
+
+// update_awake_skill (the caller has found the skill not dormant).
 void skill_update(uint owner, uint s, float dt) {
     uint prev = P(ph(owner) + PH_PREV_DETAILS);
     if (h_is_complete_first_update(owner) && list_count(prev) > 0u) {
@@ -1122,7 +1311,7 @@ void update_random_activate_skill_id_list(uint owner) {
         int param = pass == 0u ? MOD_ACTIVATE_RANDOM_RARE_SKILL : MOD_ACTIVATE_RANDOM_NORMAL_AND_RARE_SKILL;
         int n = f32_to_i32(apply_modifier(owner, param, 0.0));
         if (n <= 0) continue;
-        int cand[64];
+        // The candidates in the temporary list.
         int cn = 0;
         for (uint s = 0u; s < skill_count(owner); s++) {
             uint sp = ps(owner, s);
@@ -1134,43 +1323,79 @@ void update_random_activate_skill_id_list(uint owner) {
                 if (skill_id(owner, list_get(acts, k) / 2u) == id) in_use = true;
             }
             if (in_use || list_contains(res, uint(id))) continue;
-            if (cn >= 64) {
+            if (cn >= int(SCR_TMP_LEN)) {
                 gpu_fault(FAULT_SKILLS);
                 break;
             }
-            cand[cn++] = id;
+            tmp_put(uint(cn++), uint(id));
         }
         int drawn = n < cn ? n : cn;
         for (int c = 0; c < drawn; c++) {
             int k = net_random_next_range(0u, 0, cn);
-            list_push(res, uint(cand[k]));
-            for (int j = k; j + 1 < cn; j++) cand[j] = cand[j + 1];
+            list_push(res, tmp_at(uint(k)));
+            for (int j = k; j + 1 < cn; j++) tmp_put(uint(j), tmp_at(uint(j + 1)));
             cn--;
         }
     }
 }
 
 // The two update groups: priority 1 (SkillsFirst), then priority 0 (SkillsSecond, then the random reservation).
+// One update group: the skills of priority 1 (SkillsFirst) or 0 (SkillsSecond), in skill order.
+// The horse's skills of this priority, each updated unless dormant. Whether the horse is quiet is read once and
+// again after each update (an update can add a previous detail or a reservation; a dormant skill changes nothing).
 void skills_update_group(uint owner, int priority, float dt) {
-    for (uint s = 0u; s < skill_count(owner); s++) {
-        if (Pi(ps(owner, s) + PS_PRIORITY) == priority) skill_update(owner, s, dt);
+    uint list = P(ph(owner) + (priority == 1 ? PH_PRIO1 : PH_PRIO0));
+    uint n = P(ph(owner) + (priority == 1 ? PH_PRIO1_COUNT : PH_PRIO0_COUNT));
+    int phase = h_phase(owner);
+    float distance = h_distance(owner);
+    bool quiet = skills_quiet(owner);
+    for (uint k = 0u; k < n; k++) {
+        uint s = P(list + k);
+#if defined(SKILLS_PROBE) && SKILLS_PROBE == 1
+        probe_count += s;
+        continue;
+#endif
+        if (quiet && skill_dormant(owner, s, phase, distance)) continue;
+#if defined(SKILLS_PROBE) && SKILLS_PROBE == 2
+        probe_count++;
+        continue;
+#endif
+        skill_update(owner, s, dt);
+        quiet = skills_quiet(owner);
     }
 }
 
+// The stages run once per distinct skill program among the lanes of a subgroup, with sk_base the same in every lane
+// that runs: when the lanes run one lobby (gpu::run's batches), that is once, and every program read and every
+// branch on program data (term kinds, skill and term counts) is uniform, so the GPU reads it once for the subgroup.
 void skills_first_stage(float dt) {
-    skills_begin();
-    for (uint i = 0u; i < uint(r_num_horses()); i++) {
-        if (!h_is_finished(i)) skills_update_group(i, 1, dt);
+    uint mine = r_skill_base();
+    for (;;) {
+        uint base = subgroupBroadcastFirst(mine);
+        if (mine != base) continue;
+        skills_begin_at(base);
+        uint n = P(PR_HORSE_COUNT);
+        for (uint i = 0u; i < n; i++) {
+            if (!h_is_finished(i)) skills_update_group(i, 1, dt);
+        }
+        break;
     }
 }
 
 void skills_second_stage(float dt) {
-    skills_begin();
-    for (uint i = 0u; i < uint(r_num_horses()); i++) {
-        if (!h_is_finished(i)) {
-            skills_update_group(i, 0, dt);
-            update_random_activate_skill_id_list(i);
+    uint mine = r_skill_base();
+    for (;;) {
+        uint base = subgroupBroadcastFirst(mine);
+        if (mine != base) continue;
+        skills_begin_at(base);
+        uint n = P(PR_HORSE_COUNT);
+        for (uint i = 0u; i < n; i++) {
+            if (!h_is_finished(i)) {
+                skills_update_group(i, 0, dt);
+                update_random_activate_skill_id_list(i);
+            }
         }
+        break;
     }
 }
 

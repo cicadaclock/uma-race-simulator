@@ -20,4 +20,5 @@ void main() {
     if (r_race_done()) return;  // the race ended in an earlier step
     if (r_frame_all_finished()) finish_frame();
     else calc_horse_order(pc.dt);
+    if (exact_unsettled) set_r_gpu_fault(r_gpu_fault() | FAULT_EXACT);
 }

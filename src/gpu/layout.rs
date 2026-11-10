@@ -157,10 +157,10 @@ impl ParamWords {
     }
 }
 
-/// Lane states interleaved for upload: word `plane * lanes + lane`.
+/// Lane states interleaved for upload: word `plane * lanes + lane`, with the scratch planes after them (zero).
 pub fn interleave(states: &[LaneState]) -> Vec<u32> {
     let lanes = states.len();
-    let mut out = vec![0u32; STATE_PLANES as usize * lanes];
+    let mut out = vec![0u32; LANE_PLANES as usize * lanes];
     for (l, s) in states.iter().enumerate() {
         for (p, &w) in s.words.iter().enumerate() {
             out[p * lanes + l] = w;
