@@ -70,6 +70,17 @@ fn pack_counter(s: &mut LaneState, h: usize, f: &Counter, c: &OrderChangeCounter
     s.bool(f.changed.horse(h), c.is_order_change_per_frame);
 }
 
+/// Whether `race` fits a lane as it stands: no horse with more skill modifiers than the pools hold. A lobby full of
+/// passive skills can exceed them right after `tick::start`; [`pack`] panics on such a race.
+pub fn fits(race: &Race) -> bool {
+    race.horses.iter().all(|x| {
+        let r = &x.skill_modifier_receiver;
+        let pool: usize = r.modifier.iter().map(|(_, list)| list.len()).sum();
+        let once: usize = r.one_time_skill_modifier.iter().map(|(_, list)| list.len()).sum();
+        pool <= MAX_MODIFIERS as usize && once <= MAX_ONE_TIME_MODIFIERS as usize
+    })
+}
+
 /// The lane state of `race`.
 pub fn pack(race: &Race) -> LaneState {
     let n = race.horses.len();

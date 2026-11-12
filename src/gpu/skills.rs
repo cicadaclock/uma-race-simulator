@@ -405,12 +405,27 @@ fn build(race: &Race, labels: bool) -> SkillPack {
         ] {
             b.p[ph + k as usize] = v;
         }
-        for (priority, at_field, count_field) in [(1, PH_PRIO1, PH_PRIO1_COUNT), (0, PH_PRIO0, PH_PRIO0_COUNT)] {
+        // Each skill's sleep word, in its priority list's block (the walk reads a block's words together).
+        let mut sleep_at = vec![0u32; ns];
+        for (priority, at_field, count_field, sleep_field) in
+            [(1, PH_PRIO1, PH_PRIO1_COUNT, PH_PRIO1_SLEEP), (0, PH_PRIO0, PH_PRIO0_COUNT, PH_PRIO0_SLEEP)]
+        {
             let list: Vec<u32> = (0..ns as u32).filter(|&s| sm.skills[s as usize].priority == priority).collect();
             let at = b.prog(list.len() as u32);
             b.p[at as usize..at as usize + list.len()].copy_from_slice(&list);
             b.p[ph + at_field as usize] = at;
             b.p[ph + count_field as usize] = list.len() as u32;
+            let names: Vec<String> = if b.labels.is_some() {
+                list.iter().map(|&s| format!("s{s} ({}) sleep_distance", sm.skills[s as usize].id)).collect()
+            } else {
+                vec![String::new(); list.len()]
+            };
+            let block = b.state(&hl, &names.iter().map(String::as_str).collect::<Vec<_>>());
+            for (k, &s) in list.iter().enumerate() {
+                sleep_at[s as usize] = block + k as u32;
+                b.s[(block + k as u32) as usize] = f(sleep_distance(race, &sm.skills[s as usize]));
+            }
+            b.p[ph + sleep_field as usize] = block;
         }
         for (s, base) in sm.skills.iter().enumerate() {
             let ps = (skills + s as u32 * PS_WORDS) as usize;
@@ -588,6 +603,7 @@ fn build(race: &Race, labels: bool) -> SkillPack {
                 (PS_DETAIL0, det_at[0]),
                 (PS_DETAIL1, det_at[1]),
                 (PS_STATE, st),
+                (PS_SLEEP, sleep_at[s]),
             ] {
                 b.p[ps + k as usize] = v;
             }
@@ -595,6 +611,57 @@ fn build(race: &Race, labels: bool) -> SkillPack {
     }
     b.p[PR_STATE_WORDS as usize] = b.s.len() as u32;
     SkillPack { program: b.p, state: b.s, labels: b.labels.unwrap_or_default() }
+}
+
+/// The distance below which the skill is dormant (`skill_state.glsl` skill_sleep_distance, which this must match
+/// bit for bit): the GPU's dormancy test on the skill without the sentinels, with each wake (phase p, distance d) as
+/// one distance, max(the start of phase p, d). A horse's phase is that of its distance before its last move, so a
+/// distance below the start of phase p means a phase below p. -inf: not dormant (a cooldown running, an active
+/// detail, a detail with its own cooldown); +inf: not enabled.
+pub fn sleep_distance(race: &Race, base: &crate::sim::skill::SkillBase) -> f32 {
+    let pd = &race.info.phase_distances;
+    let phase_start = |p: i32| -> f32 {
+        if p <= 0 {
+            return f32::NEG_INFINITY;
+        }
+        if p > 4 {
+            return f32::INFINITY;
+        }
+        let mut t = pd.phase_middle_start_distance;
+        for (from, x) in [(2, pd.phase_end_start_distance), (3, pd.phase_last_start_distance), (4, pd.course_distance)] {
+            if p >= from && x > t {
+                t = x;
+            }
+        }
+        t
+    };
+    let is_coll = |c: &SkillTriggerCollection| matches!(c, SkillTriggerCollection::Collection { .. });
+    let [d0, d1] = &base.details;
+    let live1 = d1.is_use_skill_detail_cool_down_time || is_coll(&d1.pre_trigger) || is_coll(&d1.trigger);
+    if !(base.cool_down_time <= 0.0) {
+        return f32::NEG_INFINITY;
+    }
+    if d0.is_activated || (live1 && d1.is_activated) || d0.is_use_skill_detail_cool_down_time || d1.is_use_skill_detail_cool_down_time {
+        return f32::NEG_INFINITY;
+    }
+    if !base.is_activate_enable {
+        return f32::INFINITY;
+    }
+    let mut sleep = f32::INFINITY;
+    for (d, det) in [d0, d1].into_iter().enumerate() {
+        if d == 1 && !live1 {
+            continue;
+        }
+        let next = if is_coll(&det.pre_trigger) && det.is_need_pre_trigger_check { &det.pre_trigger } else { &det.trigger };
+        let SkillTriggerCollection::Collection { wake, .. } = next else { continue };
+        let s = phase_start(wake.phase);
+        let t = if s > wake.distance { s } else { wake.distance };
+        let t = if t > f32::NEG_INFINITY { t } else { f32::NEG_INFINITY };
+        if t < sleep {
+            sleep = t;
+        }
+    }
+    sleep
 }
 
 /// An ability's modifier handles as runs of consecutive ids (lo words).

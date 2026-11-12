@@ -9,9 +9,19 @@
 //! The races run in batches as large as memory allows ([`run::batch_lanes`]); the CPU builds batch b + 1 while the
 //! GPU runs batch b. Races the GPU does not run go to the CPU: pre-July-2026 data (its pacemaker update is not
 //! ported) and the analysis hooks `observed_skills`, `muted_skills` and `muted_mechanics`. So does any race the GPU
-//! flags (`gpu_fault`: a pool or list overflow, a skill state access out of range, a refinement that did not settle),
-//! so a flagged race never comes back wrong.
+//! flags (`gpu_fault`: a pool or list overflow, a skill state access out of range, a refinement that did not settle)
+//! or does not finish, so a flagged race never comes back wrong.
+//!
+//! The GPU is fastest on many seeds of few lobbies. The lanes of a subgroup (32 or 64) share each pass of the skill
+//! kernels only if they have the same skills, so the races are run grouped by lobby whatever order they come in;
+//! a call with a different lobby in every race still works, with the skill stages many times slower. Races of
+//! similar course length share a batch, since a batch runs until its longest race ends.
+//!
+//! Building the races is the CPU's part, and it is five times faster when the program's global allocator is
+//! [`crate::arena::ArenaAllocator`] (each race then comes from one region, released at once).
 
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,6 +31,7 @@ use super::pack;
 use super::run::{self, BatchWriter, Lanes, Runner, Shared, Staged, Staging};
 use super::{Buffer, Gpu};
 use crate::api::{HorseResult, RaceInput};
+use crate::arena::{self, ThreadArena};
 use crate::data::GameData;
 use crate::sim::{self, race, tick};
 
@@ -34,8 +45,12 @@ pub struct Report {
     pub batches: usize,
     /// Races the GPU does not run ([`needs_cpu`]), run on the CPU.
     pub cpu_races: usize,
-    /// GPU races flagged (gpu_fault) and run again on the CPU.
+    /// GPU races flagged (gpu_fault) or not finished, and run again on the CPU.
     pub faulted: usize,
+    /// Distinct lobbies among the GPU's races (races that differ only by seed are one lobby).
+    pub lobbies: usize,
+    /// Lanes per batch.
+    pub batch: usize,
     /// Time building and laying out races on the CPU, and stepping on the GPU.
     pub build: Duration,
     pub steps: Duration,
@@ -57,6 +72,30 @@ pub struct GpuSim<'g> {
     pub threads: usize,
     /// Lanes per batch (None: as many as fit, [`run::batch_lanes`]).
     pub batch: Option<usize>,
+}
+
+/// What makes two races the same lobby for grouping: everything a skill program is built from, but not the seed.
+/// Only an ordering hint: lanes that turn out to have different programs still run correctly.
+fn lobby_key(x: &RaceInput) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (x.course_set_id, x.ground_condition, x.weather, x.season, x.time, x.race_type, x.race_instance_id, x.horses.len()).hash(&mut h);
+    for r in &x.horses {
+        (r.chara_id, r.speed, r.stamina, r.pow, r.guts, r.wiz, r.running_style, r.motivation, r.team_id, r.popularity).hash(&mut h);
+        (r.proper_distance, r.proper_running_style, r.proper_ground, r.final_grade, r.fan_count, r.single_mode_win_count).hash(&mut h);
+        r.wiz_alt.map(|w| (w.wiz, w.mechanics)).hash(&mut h);
+        for s in &r.skills {
+            (s.skill_id, s.level).hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// Whether an error is the device or the system running out of memory.
+fn out_of_memory(e: &str) -> bool {
+    e.contains("OUT_OF_DEVICE_MEMORY")
+        || e.contains("OUT_OF_HOST_MEMORY")
+        || e.contains("no suitable memory type")
+        || e.contains("past the device's limit")
 }
 
 /// The result fields the GPU keeps, by plane; the rest are fixed once the race has started (taken from the CPU's
@@ -96,12 +135,52 @@ impl<'g> GpuSim<'g> {
     pub fn results_with_report(&self, inputs: &[RaceInput]) -> Result<(Vec<Vec<HorseResult>>, Report)> {
         let mut out: Vec<Vec<HorseResult>> = vec![Vec::new(); inputs.len()];
         let mut report = Report::default();
-        let (gpu_idx, cpu_idx): (Vec<usize>, Vec<usize>) = (0..inputs.len()).partition(|&k| !needs_cpu(self.data, &inputs[k]));
+        let (mut gpu_idx, cpu_idx): (Vec<usize>, Vec<usize>) = (0..inputs.len()).partition(|&k| !needs_cpu(self.data, &inputs[k]));
         report.gpu_races = gpu_idx.len();
         report.cpu_races = cpu_idx.len();
         let mut redo = cpu_idx;
         if !gpu_idx.is_empty() {
-            let flagged = self.run_gpu(inputs, &gpu_idx, &mut out, &mut report)?;
+            // Grouped by lobby, the lobbies by course length (then by first appearance); input order within a lobby.
+            let keys: Vec<u64> = par_map(&gpu_idx, self.threads, |&k| lobby_key(&inputs[k]));
+            let mut first: HashMap<u64, usize> = HashMap::new();
+            for (n, &key) in keys.iter().enumerate() {
+                first.entry(key).or_insert(n);
+            }
+            report.lobbies = first.len();
+            // The largest skill state among up to 16 of the lobbies (a larger one later grows the staging buffer).
+            let mut samples: Vec<usize> = first.values().map(|&n| gpu_idx[n]).collect();
+            samples.sort();
+            let samples: Vec<usize> = samples.iter().step_by(samples.len().div_ceil(16)).copied().collect();
+            let skill_words = par_map(&samples, self.threads, |&k| {
+                // (A race that cannot be packed counts for nothing here; `build_into` gives it to the CPU.)
+                std::panic::catch_unwind(|| {
+                    let r = start_race(&inputs[k], self.data);
+                    if pack::fits(&r) { super::skills::pack_skills_unlabeled(&r).state.len() } else { 0 }
+                })
+                .unwrap_or(0)
+            })
+            .into_iter()
+            .max()
+            .unwrap_or(1);
+            if first.len() > 1 {
+                let distance = |k: usize| self.data.master.race_course_set.get(&inputs[k].course_set_id).map_or(0, |c| c.distance);
+                let mut order: Vec<usize> = (0..gpu_idx.len()).collect();
+                order.sort_by_key(|&n| (distance(gpu_idx[n]), first[&keys[n]], n));
+                gpu_idx = order.iter().map(|&n| gpu_idx[n]).collect();
+            }
+            let mut batch = self.batch.unwrap_or_else(|| run::batch_lanes(self.gpu, skill_words)).min(gpu_idx.len()).max(1);
+            let flagged = loop {
+                let mut r = Report::default();
+                match self.run_gpu(inputs, &gpu_idx, batch, skill_words, &mut out, &mut r) {
+                    Ok(f) => {
+                        (report.batches, report.build, report.steps, report.batch) = (r.batches, r.build, r.steps, batch);
+                        break f;
+                    }
+                    // Not enough memory for this batch size (another program may hold some): half of it.
+                    Err(e) if out_of_memory(&e) && batch > 1024 => batch = (batch / 2).next_multiple_of(64),
+                    Err(e) => return Err(e),
+                }
+            };
             report.faulted = flagged.len();
             redo.extend(flagged);
         }
@@ -113,19 +192,13 @@ impl<'g> GpuSim<'g> {
         Ok((out, report))
     }
 
-    /// The races `idx` on the GPU, into `out`; returns the flagged ones.
-    fn run_gpu(&self, inputs: &[RaceInput], idx: &[usize], out: &mut [Vec<HorseResult>], report: &mut Report) -> Result<Vec<usize>> {
+    /// The races `idx` on the GPU in batches of `batch`, into `out`; returns the flagged ones.
+    fn run_gpu(&self, inputs: &[RaceInput], idx: &[usize], batch: usize, skill_words: usize, out: &mut [Vec<HorseResult>], report: &mut Report) -> Result<Vec<usize>> {
         let builders = self.threads.saturating_sub(1).max(1);
         let shared = Shared::default();
-        // The batch size and the staging buffer from the first race (a later batch that needs more grows it).
-        let first_skill_words = {
-            let r = start_race(&inputs[idx[0]], self.data);
-            super::skills::pack_skills_unlabeled(&r).state.len()
-        };
-        let batch = self.batch.unwrap_or_else(|| run::batch_lanes(self.gpu, first_skill_words)).min(idx.len()).max(1);
         let batches: Vec<&[usize]> = idx.chunks(batch).collect();
         report.batches = batches.len();
-        let mut staging = Staging::new(self.gpu, batch, first_skill_words + first_skill_words / 4)?;
+        let mut staging = Staging::new(self.gpu, batch, skill_words + skill_words / 8)?;
         let mut flagged = Vec::new();
         let t = Instant::now();
         let mut next = Some(self.build(inputs, batches[0], &mut staging, &shared, builders)?);
@@ -164,7 +237,7 @@ impl<'g> GpuSim<'g> {
             }
             let lanes = dev.lanes;
             for (l, &k) in batches[b].iter().enumerate() {
-                if planes.fault[l] != 0 {
+                if planes.fault[l] != 0 || planes.done[l] == 0 {
                     flagged.push(k);
                     continue;
                 }
@@ -203,18 +276,16 @@ impl<'g> GpuSim<'g> {
         }
     }
 
-    /// Steps the batch until every race has ended; its result planes and fault flags.
+    /// Steps the batch until every race has ended (or [`MAX_STEPS`]: a race still running then goes to the CPU);
+    /// its result planes, fault flags and whether each race ended.
     fn run_batch(&self, dev: &Lanes) -> Result<Planes> {
         let mut pace = Duration::ZERO;
         let mut steps = 0u32;
-        loop {
+        while steps < MAX_STEPS {
             self.runner.steps_paced(dev, &self.params, 200, Duration::from_millis(250), &mut pace)?;
             steps += 200;
             if dev.count_done(self.gpu)? == dev.lanes {
                 break;
-            }
-            if steps > 100_000 {
-                return Err("a race did not end in 100000 steps".into());
             }
         }
         let m = layout::MAX_HORSES;
@@ -223,7 +294,8 @@ impl<'g> GpuSim<'g> {
             result.push(dev.read_planes(self.gpu, f.horse(0), m)?);
         }
         let fault = dev.read_planes(self.gpu, layout::R_GPU_FAULT.race(), 1)?;
-        Ok(Planes { result, fault })
+        let done = dev.read_planes(self.gpu, layout::R_RACE_DONE.race(), 1)?;
+        Ok(Planes { result, fault, done })
     }
 }
 
@@ -231,7 +303,15 @@ struct Planes {
     /// RESULT_PLANES' horse planes, word `h * lanes + lane`.
     result: Vec<Vec<u32>>,
     fault: Vec<u32>,
+    done: Vec<u32>,
 }
+
+/// `gpu_fault` of a lane whose race could not be packed (no kernel sets this bit).
+const FAULT_NOT_PACKED: u32 = 1 << 31;
+
+/// Steps after which a race still running is given to the CPU: 15 a second, so 20 minutes of race (the longest
+/// course takes under 4).
+const MAX_STEPS: u32 = 18_000;
 
 /// Lays out the races `idx` in a staging buffer's words, from `threads` threads, 16 lanes at a time
 /// ([`BatchWriter`]); each lane's fixed results too. Err(the skill state words a lane needs) if one does not fit.
@@ -251,33 +331,66 @@ fn build_into(
         for (c, chunk) in idx.chunks(per).enumerate() {
             let (writer, fixed) = (&writer, &fixed);
             sc.spawn(move || {
-                let mut block: Vec<(Vec<u32>, Vec<u32>)> = (0..BatchWriter::BLOCK).map(|_| (Vec::new(), Vec::new())).collect();
-                let mut mine = Vec::new();
+                // With crate::arena as the global allocator each race is built in this thread's region and released
+                // at once; what outlives a race is allocated in arena::outside. (No effect otherwise.)
+                let _arena = ThreadArena::attach();
+                let mut block: Vec<(Vec<u32>, Vec<u32>)> =
+                    arena::outside(|| (0..BatchWriter::BLOCK).map(|_| (Vec::new(), Vec::new())).collect());
+                let mut mine: Vec<(usize, Vec<Fixed>)> = arena::outside(|| Vec::with_capacity(chunk.len()));
                 for (n, lanes) in chunk.chunks(BatchWriter::BLOCK).enumerate() {
                     let first = c * per + n * BatchWriter::BLOCK;
                     for (j, &k) in lanes.iter().enumerate() {
-                        let r = start_race(&inputs[k], data);
-                        let mut state = pack::pack(&r);
-                        let skills = super::skills::pack_skills_unlabeled(&r);
-                        let (course, program) = (shared.course(&r), shared.program(&skills.program));
-                        let (cb, sb) = writer.place(&course, &program);
-                        run::ready_state(&mut state, cb, sb);
-                        block[j].0.clone_from(&state.words);
-                        block[j].1.clone_from(&skills.state);
-                        let f = r.horses.iter().map(|h| Fixed {
-                            start_delay_time: h.delay_time_saved,
-                            wiz_order: h.wiz_order,
-                            running_style: h.horse_data.running_style as i32,
+                        // SAFETY: the race, its packed state and skills end with the scope; the block's words, the
+                        // fixed results and the shared blocks are allocated outside it.
+                        let _scope = unsafe { arena::open_scope() };
+                        // A race that cannot be packed (more modifiers at the start than a lane holds; anything
+                        // else `pack` panics on) has its lane left ended and flagged, and the CPU runs the race.
+                        let packed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let r = start_race(&inputs[k], data);
+                            if !pack::fits(&r) {
+                                return None;
+                            }
+                            let mut state = pack::pack(&r);
+                            let skills = super::skills::pack_skills_unlabeled(&r);
+                            let (cb, sb) = arena::outside(|| {
+                                let (course, program) = (shared.course(&r), shared.program(&skills.program));
+                                writer.place(&course, &program)
+                            });
+                            run::ready_state(&mut state, cb, sb);
+                            arena::outside(|| {
+                                block[j].0.clone_from(&state.words);
+                                block[j].1.clone_from(&skills.state);
+                                let f = r.horses.iter().map(|h| Fixed {
+                                    start_delay_time: h.delay_time_saved,
+                                    wiz_order: h.wiz_order,
+                                    running_style: h.horse_data.running_style as i32,
+                                });
+                                Some(f.collect::<Vec<_>>())
+                            })
+                        }));
+                        arena::outside(|| match packed {
+                            Ok(Some(f)) => mine.push((first + j, f)),
+                            Ok(None) | Err(_) => {
+                                let (state, skill) = &mut block[j];
+                                state.clear();
+                                state.resize(layout::STATE_PLANES as usize, 0);
+                                state[layout::R_RACE_DONE.race() as usize] = 1;
+                                state[layout::R_GPU_FAULT.race() as usize] = FAULT_NOT_PACKED;
+                                skill.clear();
+                            }
                         });
-                        mine.push((first + j, f.collect::<Vec<_>>()));
                     }
-                    let refs: Vec<(&[u32], &[u32])> = block[..lanes.len()].iter().map(|b| (b.0.as_slice(), b.1.as_slice())).collect();
-                    writer.put_block(first, &refs);
+                    arena::outside(|| {
+                        let refs: Vec<(&[u32], &[u32])> = block[..lanes.len()].iter().map(|b| (b.0.as_slice(), b.1.as_slice())).collect();
+                        writer.put_block(first, &refs);
+                    });
                 }
-                let mut all = fixed.lock().unwrap();
-                for (l, f) in mine {
-                    all[l] = f;
-                }
+                arena::outside(|| {
+                    let mut all = fixed.lock().unwrap();
+                    for (l, f) in mine {
+                        all[l] = f;
+                    }
+                });
             });
         }
     });

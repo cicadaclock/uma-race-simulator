@@ -686,6 +686,17 @@ fn run(args: &Args) -> Result<bool, String> {
     let i = &gpu.info;
     let fc = i.float_controls;
     println!("Device          {} — {} {} — Vulkan {} — subgroup {}", i.name, i.driver_name, i.driver_info, i.api_version_string(), i.subgroup_size);
+    // The size a kernel runs with when it asks for one (gpu::run asks for 32, and 64 for the skill kernels).
+    let (lo, hi) = i.subgroup_sizes;
+    if lo != 0 && lo != hi {
+        let mut parts = Vec::new();
+        let mut w = lo;
+        while w <= hi {
+            parts.push(format!("asked for {w}: runs with {}", gpu.subgroup_size_built(w)?));
+            w *= 2;
+        }
+        println!("Subgroup size   {}", parts.join(" · "));
+    }
     println!(
         "Float controls  denormals preserved: f32 {}, f64 {} · signed zero/Inf/NaN preserved: f32 {}, f64 {} · round to even: f32 {}, f64 {}",
         yes(fc.denorm_preserve_32),

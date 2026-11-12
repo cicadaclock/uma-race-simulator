@@ -163,16 +163,22 @@ fn run(args: &Args) -> Result<bool, String> {
     let n = inputs.len();
     println!("Lobby   {label}: {} runners, {n} race seeds, {} CPU threads", input.horses.len(), args.threads);
 
-    // The CPU: whole races on every thread (the first --check of them).
+    // The CPU: whole races on every thread: --check of them, spread evenly over the seeds, so over every batch and
+    // every part of a batch.
     let checked = args.check.unwrap_or(n).min(n);
-    let t = Instant::now();
-    let cpu: Vec<Vec<(i32, u32)>> = par_map(&inputs[..checked], args.threads, |x| {
+    let sample: Vec<usize> = (0..checked).map(|j| (j as u64 * n as u64 / checked.max(1) as u64) as usize).collect();
+    let cpu_race = |x: &RaceInput| {
         let mut race = race::init(x, &data);
         race.record_frames = false;
         tick::start(&mut race);
-        while !tick::step(&mut race) {}
-        arena::outside(|| cpu_results(&race))
-    });
+        let mut steps = 1u32;
+        while !tick::step(&mut race) {
+            steps += 1;
+        }
+        arena::outside(|| (cpu_results(&race), steps))
+    };
+    let t = Instant::now();
+    let cpu: Vec<Vec<(i32, u32)>> = par_map(&sample, args.threads, |&k| cpu_race(&inputs[k]).0);
     let cpu_time = t.elapsed();
 
     // Where the CPU's share of a GPU race goes (one thread, the first 256 seeds).
@@ -232,7 +238,9 @@ fn run(args: &Args) -> Result<bool, String> {
                 let Some(s) = s else { continue };
                 // The first of the names the drivers use for each value.
                 let get = |names: &[&str]| names.iter().find_map(|n| s.values.iter().find(|(k, _)| k == n).map(|p| p.1));
-                let mut parts: Vec<String> = s.subgroup_size.map(|w| format!("subgroup {w}")).into_iter().collect();
+                // Not the driver's subgroup size: the RX 7900 XT's reports 64 whatever the kernel was built for
+                // (gpu_selftest prints what kernels run with).
+                let mut parts: Vec<String> = Vec::new();
                 if let Some(v) = get(&["used VGPRs", "numUsedVgprs", "VGPRs"]) {
                     parts.push(format!("{v} VGPRs"));
                 }
@@ -257,6 +265,10 @@ fn run(args: &Args) -> Result<bool, String> {
     let mut first_bad: Option<String> = None;
     let shared = Shared::default();
     let mut max_steps = 0u64;
+    let mut batch_steps: Vec<(u64, Duration)> = Vec::new();
+    // (seed number, steps after which it was still running, the GPU's results, its fault bits)
+    let mut stragglers: Vec<(usize, u64, Vec<(i32, u32)>, u32)> = Vec::new();
+    let mut flagged = 0usize;
     // The CPU builds and packs each race, straight into a staging buffer kept from batch to batch (BatchWriter: no
     // per-lane allocation to free), on all but one thread so the GPU's submissions are not delayed. A batch whose
     // skill state does not fit is built again as kept lanes (prepare), and the buffer grows. Batch b + 1 is built
@@ -324,26 +336,31 @@ fn run(args: &Args) -> Result<bool, String> {
     let batch = args.batch.unwrap_or_else(|| gpu_run::batch_lanes(&gpu, first_skill_words)).min(n);
     let (device_mem, host_mem) = gpu.memory_heaps();
     println!(
-        "Batches of {batch} lanes ({}; device memory {} GB, system memory it sees {} GB)",
+        "Batches of {batch} lanes ({}; device memory {} GB, system memory it sees {} GB, a buffer up to {:.1} GB: {} lanes of this lobby)",
         if args.batch.is_some() { "--batch" } else { "as many as fit" },
         device_mem >> 30,
-        host_mem >> 30
+        host_mem >> 30,
+        gpu.info.max_buffer_bytes as f64 / (1u64 << 30) as f64,
+        gpu_run::max_lanes(&gpu, first_skill_words)
     );
     let batches: Vec<&[RaceInput]> = inputs.chunks(batch).collect();
     let mut staging = Some(Staging::new(&gpu, batches[0].len(), first_skill_words)?);
     let mut next = Some(build(batches[0], staging.as_mut().map(|s| s.words_mut())));
     let mut prev: Option<gpu_run::Lanes> = None;
     let mut probe_split: Option<Vec<(&str, Duration)>> = None;
+    // The probes' time (building their kernels, uploading their copies, running them): not part of end to end.
+    let mut probing = Duration::ZERO;
     for (b, _) in batches.iter().enumerate() {
         let (laid_out, built) = next.take().unwrap();
         setup += built;
         // --profile: SkillsSecond split into its walk, its dormancy tests and its updates, on copies of the first batch
         // (the probes change the races, so they run apart from the timed ones).
         if args.profile && b == 0 {
+            let t = Instant::now();
             let mut parts = Vec::new();
             for (label, spirv) in [
-                ("the walk", shaders::PROBE_SKILLS_WALK),
-                ("the dormancy tests", shaders::PROBE_SKILLS_DORMANT),
+                ("the walk, with the sleep distances read 32 at a time", shaders::PROBE_SKILLS_WALK),
+                ("the full dormancy tests (of the skills not below their sleep distance)", shaders::PROBE_SKILLS_DORMANT),
             ] {
                 let probe = Runner::with(&gpu, &[("skills_second", spirv)])?;
                 let copy = match &laid_out {
@@ -354,6 +371,7 @@ fn run(args: &Args) -> Result<bool, String> {
                 parts.push((label, per.iter().find(|x| x.0 == "skills_second").map_or(Duration::ZERO, |x| x.1)));
             }
             probe_split = Some(parts);
+            probing += t.elapsed();
         }
         let t = Instant::now();
         let dev = match &laid_out {
@@ -383,20 +401,70 @@ fn run(args: &Args) -> Result<bool, String> {
             let t = Instant::now();
             let mut pace = Duration::ZERO;
             let mut done_steps = 0u64;
-            if args.profile && b == 0 {
-                // The first 200 steps with a timestamp after every kernel (they count as steps of the batch).
-                let per = runner.profile(&dev, &params, 200)?;
-                let sum: Duration = per.iter().map(|p| p.1).sum();
-                println!("GPU time per step over the first 200 steps of {} lanes:", dev.lanes);
-                for (name, d) in &per {
-                    println!("  {name:<14} {:>8.1} µs  {:>5.1} %", d.as_secs_f64() * 1e6 / 200.0, 100.0 * d.as_secs_f64() / sum.as_secs_f64());
+            // The batch in chunks of 200 steps. With --profile the first batch has three of them timed kernel by
+            // kernel (a timestamp after every kernel; they count as steps of the batch): the work changes along a
+            // race, the skills' above all.
+            const WINDOWS: [u64; 4] = [0, 600, 1200, 1600];
+            let profiled = args.profile && b == 0;
+            let mut table: Vec<(u64, Vec<(&str, Duration)>)> = Vec::new();
+            // (first step, timed by kernel, wall ms per step, races still running after it)
+            let mut chunks: Vec<(u64, bool, f64, usize)> = Vec::new();
+            loop {
+                let start = done_steps;
+                let wall = Instant::now();
+                let window = profiled && WINDOWS.contains(&start);
+                if window {
+                    let per = runner.profile(&dev, &params, 200)?;
+                    gpu_time += per.iter().map(|p| p.1).sum::<Duration>();
+                    table.push((start, per));
+                } else {
+                    gpu_time += runner.steps_paced(&dev, &params, 200, Duration::from_millis(250), &mut pace)?;
                 }
-                println!("  {:<14} {:>8.1} µs\n", "all", sum.as_secs_f64() * 1e6 / 200.0);
+                let ms = wall.elapsed().as_secs_f64() * 1e3 / 200.0;
+                done_steps += 200;
+                let done = dev.count_done(&gpu)?;
+                chunks.push((start, window, ms, dev.lanes - done));
+                // The last races of a batch still running (the batch waits for them): which they are.
+                if done < dev.lanes && dev.lanes - done <= 16 {
+                    let plane = dev.read_planes(&gpu, layout::R_RACE_DONE.race(), 1)?;
+                    for l in (0..dev.lanes).filter(|&l| plane[l] == 0) {
+                        match stragglers.iter_mut().find(|x| x.0 == b * batch + l) {
+                            Some(x) => x.1 = done_steps,
+                            None => stragglers.push((b * batch + l, done_steps, Vec::new(), 0)),
+                        }
+                    }
+                }
+                if done == dev.lanes {
+                    break;
+                }
+                if done_steps > 100_000 {
+                    return Err("a race did not end in 100000 steps".into());
+                }
+            }
+            if profiled {
+                let us = |d: Duration| d.as_secs_f64() * 1e6 / 200.0;
+                println!("GPU time per step (µs) of {} lanes, over 200 steps from step:", dev.lanes);
+                print!("  {:<14}", "");
+                for (start, _) in &table {
+                    print!(" {start:>9}");
+                }
+                println!();
+                for (k, (name, _)) in table[0].1.iter().enumerate() {
+                    print!("  {name:<14}");
+                    for (_, per) in &table {
+                        print!(" {:>9.1}", us(per[k].1));
+                    }
+                    println!();
+                }
+                print!("  {:<14}", "all");
+                for (_, per) in &table {
+                    print!(" {:>9.1}", us(per.iter().map(|p| p.1).sum()));
+                }
+                println!("\n");
                 if let Some(parts) = &probe_split {
                     // Each probe does more than the one before; the last part is the rest of the real kernel.
-                    let full = per.iter().find(|x| x.0 == "skills_second").map_or(Duration::ZERO, |x| x.1);
-                    let us = |d: Duration| d.as_secs_f64() * 1e6 / 200.0;
-                    println!("SkillsSecond per step, from probes on copies of the batch:");
+                    let full = table[0].1.iter().find(|x| x.0 == "skills_second").map_or(Duration::ZERO, |x| x.1);
+                    println!("SkillsSecond per step over the first 200, from probes on copies of the batch:");
                     let mut before = Duration::ZERO;
                     for (label, d) in parts {
                         println!("  {:>8.1} µs  {label}", us(d.saturating_sub(before)));
@@ -404,20 +472,16 @@ fn run(args: &Args) -> Result<bool, String> {
                     }
                     println!("  {:>8.1} µs  the updates of the skills that are not dormant\n", us(full.saturating_sub(before)));
                 }
-                gpu_time += sum;
-                done_steps += 200;
-            }
-            loop {
-                gpu_time += runner.steps_paced(&dev, &params, 200, Duration::from_millis(250), &mut pace)?;
-                done_steps += 200;
-                if dev.count_done(&gpu)? == dev.lanes {
-                    break;
+                // The whole batch as the clock saw it: the tail, where a few long races keep the batch going, and
+                // whatever a submission costs beyond its kernels.
+                println!("The first batch by 200 steps: first step, ms per step on the clock, races still running after");
+                for (start, window, ms, running) in &chunks {
+                    println!("  {start:>6} {ms:>8.2} {running:>8}{}", if *window { "   (timed by kernel)" } else { "" });
                 }
-                if done_steps > 100_000 {
-                    return Err("a race did not end in 100000 steps".into());
-                }
+                println!();
             }
             steps += t.elapsed();
+            batch_steps.push((done_steps, t.elapsed()));
             max_steps = max_steps.max(done_steps);
             // Only the planes the results come from.
             let t = Instant::now();
@@ -426,35 +490,61 @@ fn run(args: &Args) -> Result<bool, String> {
             let time = dev.read_planes(&gpu, layout::H_FINISH_TIME_SCALED.horse(0), m)?;
             let fault = dev.read_planes(&gpu, layout::R_GPU_FAULT.race(), 1)?;
             readback += t.elapsed();
-            for l in 0..dev.lanes {
-                let k = b * batch + l;
-                if k >= checked {
-                    break;
-                }
-                let g: Vec<(i32, u32)> =
-                    (0..input.horses.len()).map(|h| (order[h * dev.lanes + l] as i32, time[h * dev.lanes + l])).collect();
-                if fault[l] == 0 && g == cpu[k] {
+            let lane_results = |l: usize| -> Vec<(i32, u32)> {
+                (0..input.horses.len()).map(|h| (order[h * dev.lanes + l] as i32, time[h * dev.lanes + l])).collect()
+            };
+            let first = sample.partition_point(|&k| k < b * batch);
+            for (j, &k) in sample.iter().enumerate().skip(first).take_while(|x| *x.1 < b * batch + dev.lanes) {
+                let l = k - b * batch;
+                let g = lane_results(l);
+                if fault[l] == 0 && g == cpu[j] {
                     same += 1;
                 } else if first_bad.is_none() {
-                    first_bad = Some(format!("seed {}: CPU {:?}, GPU {:?}", inputs[k].random_seed, cpu[k], g));
+                    first_bad = Some(format!("seed number {k} ({}): CPU {:?}, GPU {:?}", inputs[k].random_seed, cpu[j], g));
                 }
             }
+            for x in stragglers.iter_mut().filter(|x| x.0 >= b * batch && x.0 < b * batch + dev.lanes) {
+                x.2 = lane_results(x.0 - b * batch);
+                x.3 = fault[x.0 - b * batch];
+            }
+            flagged += fault.iter().filter(|&&f| f != 0).count();
             next = pending.map(|h| h.join().expect("builder panicked"));
             Ok(())
         })?;
         prev = Some(dev);
     }
-    let total = t_gpu.elapsed();
+    let total = t_gpu.elapsed().saturating_sub(probing);
+    let probes = if probing.is_zero() { String::new() } else { format!("; not counting {:.2} s of --profile probes", probing.as_secs_f64()) };
     println!("CPU, {} threads      {}   {:.2} s", args.threads, rate(checked, cpu_time), cpu_time.as_secs_f64());
-    println!("GPU, end to end       {}   {:.2} s (the next batch builds while the GPU runs one)", rate(n, total), total.as_secs_f64());
+    println!("GPU, end to end       {}   {:.2} s (the next batch builds while the GPU runs one{probes})", rate(n, total), total.as_secs_f64());
     println!("  build and lay out   {}   {:.2} s (on {builders} CPU threads; the first batch before the GPU starts)", rate(n, setup), setup.as_secs_f64());
     println!("  upload              {}   {:.2} s", rate(n, upload), upload.as_secs_f64());
     println!("  steps               {}   {:.2} s ({:.2} s in submissions, up to {max_steps} steps per batch)", rate(n, steps), steps.as_secs_f64(), gpu_time.as_secs_f64());
+    if batch_steps.len() > 1 {
+        let each: Vec<String> = batch_steps.iter().map(|(n, d)| format!("{:.2} s for {n} steps", d.as_secs_f64())).collect();
+        println!("    by batch: {}", each.join(", "));
+    }
     println!("  read back           {}   {:.2} s", rate(n, readback), readback.as_secs_f64());
-    let of = if checked < n { format!(" (the first {checked} compared)") } else { String::new() };
+    // The races the batches waited for, against the CPU: how long the CPU's race is, and its results.
+    let mut late_ok = true;
+    if !stragglers.is_empty() {
+        println!("\nThe last races running in their batch (seed number, still running after step, the CPU's steps, results):");
+        for (k, after, g, fault) in stragglers.iter().take(16) {
+            let (c, cpu_steps) = cpu_race(&inputs[*k]);
+            let ok = &c == g && *fault == 0;
+            late_ok &= ok;
+            let what = if *fault != 0 { format!("flagged by a kernel (gpu_fault {fault})") } else if ok { "identical".into() } else { "DIFFER".into() };
+            println!("  {k:>7} {after:>6} {cpu_steps:>6}  {what}");
+        }
+    }
+    if flagged > 0 {
+        // GpuSim runs these on the CPU; here they only count.
+        println!("\n{flagged} of {n} races flagged by a kernel (gpu_fault): the entry point runs such races on the CPU");
+    }
+    let of = if checked < n { format!(" ({checked} spread over the seeds compared)") } else { String::new() };
     println!("\nResults: {same} of {checked} races identical{of} (finish order and time of every runner)");
     if let Some(e) = &first_bad {
         println!("  first difference: {e}");
     }
-    Ok(same == checked)
+    Ok(same == checked && late_ok)
 }

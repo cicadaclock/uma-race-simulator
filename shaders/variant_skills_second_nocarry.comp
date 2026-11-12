@@ -1,0 +1,4 @@
+#version 460
+// Unused: gpu_bench's experiment kernel, removed. Delete this file and shaders/prebuilt/variant_skills_second_nocarry.spv.
+layout(local_size_x = 1) in;
+void main() {}

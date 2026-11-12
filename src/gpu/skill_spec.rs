@@ -224,6 +224,9 @@ pub const RECORDS: &[(&str, &[&str])] = &[
             "prio1_count",
             "prio0",
             "prio0_count",
+            // state offsets of the sleep distances of those skills, one word each in list order (see PS sleep)
+            "prio1_sleep",
+            "prio0_sleep",
         ],
     ),
     // Program: a skill.
@@ -244,6 +247,10 @@ pub const RECORDS: &[(&str, &[&str])] = &[
             "detail1",
             // state: cool_down_time, is_activate_enable
             "state",
+            // state offset of the skill's sleep distance (in its horse's block for its priority): the distance below
+            // which the skill is dormant, a function of the skill's state that the GPU keeps up to date and the
+            // packer computes (skills::sleep_distance). -inf: not dormant; +inf: not enabled.
+            "sleep",
         ],
     ),
     // Program: a skill detail.

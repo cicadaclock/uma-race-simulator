@@ -43,6 +43,9 @@ pub struct DeviceInfo {
     pub subgroup_size: u32,
     pub float_controls: FloatControls,
     pub max_workgroups_x: u32,
+    /// The largest storage buffer a kernel can address (`maxStorageBufferRange`, and no more than 32-bit byte
+    /// offsets reach). [`Gpu::device_buffer`] and [`Gpu::host_buffer`] refuse a larger one.
+    pub max_buffer_bytes: u64,
     /// Nanoseconds per timestamp tick, and the valid timestamp bits of the queue (0: no timestamps).
     pub timestamp_period: f32,
     pub timestamp_bits: u32,
@@ -66,7 +69,11 @@ pub struct Gpu {
     instance: ash::Instance,
     device: ash::Device,
     queue: vk::Queue,
+    /// Held for every use of the queue, the command pool and the descriptor pool (Vulkan leaves their
+    /// synchronization to the caller), so a `Gpu` can be used from several threads; submissions then take turns.
     queue_lock: Mutex<()>,
+    physical: vk::PhysicalDevice,
+    memory_budget: bool,
     command_pool: vk::CommandPool,
     descriptor_pool: vk::DescriptorPool,
     memory: vk::PhysicalDeviceMemoryProperties,
@@ -110,6 +117,8 @@ struct Opened {
     info: DeviceInfo,
     modes: FloatModes,
     wave: u32,
+    physical: vk::PhysicalDevice,
+    memory_budget: bool,
 }
 
 /// A storage buffer. Host buffers are mapped and read/written directly; device buffers go through a staging copy.
@@ -190,6 +199,8 @@ impl Gpu {
                 device: o.device,
                 queue: o.queue,
                 queue_lock: Mutex::new(()),
+                physical: o.physical,
+                memory_budget: o.memory_budget,
                 command_pool: o.command_pool,
                 descriptor_pool: o.descriptor_pool,
                 memory: o.memory,
@@ -330,6 +341,7 @@ impl Gpu {
             driver_info: c_str(drv.driver_info_as_c_str()),
             subgroup_size: sg.subgroup_size,
             max_workgroups_x: props.limits.max_compute_work_group_count[0],
+            max_buffer_bytes: (props.limits.max_storage_buffer_range as u64).min(u32::MAX as u64),
             timestamp_period: props.limits.timestamp_period,
             timestamp_bits: 0,
             subgroup_sizes,
@@ -404,6 +416,7 @@ impl Gpu {
             Err(_) if lo != 0 && (lo..=hi).contains(&32) => 32,
             Err(_) => 0,
         };
+        let exts_of_device = unsafe { instance.enumerate_device_extension_properties(pd) }.unwrap_or_default();
         let mut exts: Vec<*const std::ffi::c_char> = Vec::new();
         if info.shader_info {
             exts.push(c"VK_AMD_shader_info".as_ptr());
@@ -415,6 +428,9 @@ impl Gpu {
         }
         if info.executable_info {
             exts.push(c"VK_KHR_pipeline_executable_properties".as_ptr());
+        }
+        if exts_of_device.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == c"VK_EXT_memory_budget")) {
+            exts.push(c"VK_EXT_memory_budget".as_ptr());
         }
         let mut size_control = vk::PhysicalDeviceSubgroupSizeControlFeatures::default().subgroup_size_control(true);
         let mut executable = vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default().pipeline_executable_info(true);
@@ -465,17 +481,49 @@ impl Gpu {
             rounding_rte_32: fc.rounding_rte_32,
             rounding_rte_64: fc.rounding_rte_64,
         };
-        Ok(Opened { device, queue, command_pool, descriptor_pool, memory, info, modes, wave })
+        let memory_budget = exts_of_device.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == c"VK_EXT_memory_budget"));
+        Ok(Opened { device, queue, command_pool, descriptor_pool, memory, info, modes, wave, physical: pd, memory_budget })
     }
 
     /// The largest device-local heap and the largest other heap (system memory the device can see), in bytes. On a
     /// device whose heaps are all device-local, both are the largest.
     pub fn memory_heaps(&self) -> (u64, u64) {
         let heaps = &self.memory.memory_heaps[..self.memory.memory_heap_count as usize];
-        let local = |h: &vk::MemoryHeap| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
-        let device = heaps.iter().filter(|h| local(h)).map(|h| h.size).max().unwrap_or(0);
-        let host = heaps.iter().filter(|h| !local(h)).map(|h| h.size).max().unwrap_or(device);
+        let sizes: Vec<u64> = heaps.iter().map(|h| h.size).collect();
+        self.largest_heaps(&sizes)
+    }
+
+    /// [`Gpu::memory_heaps`] with what this process can still allocate from each heap now, where the driver says
+    /// (`VK_EXT_memory_budget`: other programs' use is taken off); the heap sizes otherwise.
+    pub fn memory_available(&self) -> (u64, u64) {
+        if !self.memory_budget {
+            return self.memory_heaps();
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        unsafe { self.instance.get_physical_device_memory_properties2(self.physical, &mut p2) };
+        let n = self.memory.memory_heap_count as usize;
+        let free: Vec<u64> = (0..n).map(|i| budget.heap_budget[i].saturating_sub(budget.heap_usage[i])).collect();
+        self.largest_heaps(&free)
+    }
+
+    fn largest_heaps(&self, bytes: &[u64]) -> (u64, u64) {
+        let heaps = &self.memory.memory_heaps[..self.memory.memory_heap_count as usize];
+        let local = |i: usize| heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+        let device = (0..heaps.len()).filter(|&i| local(i)).map(|i| bytes[i]).max().unwrap_or(0);
+        let host = (0..heaps.len()).filter(|&i| !local(i)).map(|i| bytes[i]).max().unwrap_or(device);
         (device, host)
+    }
+
+    /// The subgroup size a kernel built for `wave` lanes runs with (`gl_SubgroupSize` in the probe kernel; 0: built
+    /// with the driver's choice). The check on [`Gpu::kernels_sized`]: the RX 7900 XT's driver reports 64 for every
+    /// pipeline in its executable properties, whatever size the pipeline asked for and got.
+    pub fn subgroup_size_built(&self, wave: u32) -> Result<u32> {
+        let buf = self.upload(&[[0u32; 2]; 8])?;
+        let k = self.kernels_sized(&[(super::shaders::PROBE, 1, 0)], &[wave])?.pop().unwrap();
+        k.dispatch(&[&buf], &[], 1)?;
+        let out: Vec<[u32; 2]> = self.read(&buf, 8)?;
+        Ok(out[6][1])
     }
 
     fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags, prefer: vk::MemoryPropertyFlags) -> Option<u32> {
@@ -489,6 +537,10 @@ impl Gpu {
 
     fn buffer(&self, size: u64, host: bool) -> Result<Buffer<'_>> {
         let size = size.max(16);
+        if size > self.info.max_buffer_bytes {
+            // A kernel would address past the range the device binds; its accesses would land anywhere.
+            return Err(format!("a buffer of {size} bytes is past the device's limit of {} bytes", self.info.max_buffer_bytes));
+        }
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
         let d = &self.device;
         let buffer = unsafe {
@@ -600,6 +652,7 @@ impl Gpu {
     /// Records `f` into a fresh command buffer between full memory barriers, submits it and waits.
     fn submit(&self, f: impl FnOnce(vk::CommandBuffer)) -> Result<Duration> {
         let d = &self.device;
+        let _guard = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
         let cb = unsafe {
             d.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
@@ -626,12 +679,9 @@ impl Gpu {
             let cbs = [cb];
             let submit = [vk::SubmitInfo::default().command_buffers(&cbs)];
             let t0 = Instant::now();
-            let r = {
-                let _guard = self.queue_lock.lock().unwrap();
-                unsafe { d.queue_submit(self.queue, &submit, fence) }
-                    .map_err(vkerr("vkQueueSubmit"))
-                    .and_then(|_| unsafe { d.wait_for_fences(&[fence], true, u64::MAX) }.map_err(vkerr("vkWaitForFences")))
-            };
+            let r = unsafe { d.queue_submit(self.queue, &submit, fence) }
+                .map_err(vkerr("vkQueueSubmit"))
+                .and_then(|_| unsafe { d.wait_for_fences(&[fence], true, u64::MAX) }.map_err(vkerr("vkWaitForFences")));
             let dt = t0.elapsed();
             unsafe { d.destroy_fence(fence, None) };
             r.map(|_| dt)
@@ -784,11 +834,7 @@ impl Kernel<'_> {
         assert!(groups <= self.gpu.info.max_workgroups_x, "too many workgroups");
         let g = self.gpu;
         let d = &g.device;
-        let set_layouts = [self.set_layout];
-        let set = unsafe {
-            d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(g.descriptor_pool).set_layouts(&set_layouts))
-        }
-        .map_err(vkerr("vkAllocateDescriptorSets"))?[0];
+        let set = g.allocate_set(self.set_layout)?;
         let infos: Vec<[vk::DescriptorBufferInfo; 1]> =
             buffers.iter().map(|b| [vk::DescriptorBufferInfo { buffer: b.buffer, offset: 0, range: vk::WHOLE_SIZE }]).collect();
         let writes: Vec<_> = infos
@@ -811,7 +857,7 @@ impl Kernel<'_> {
             }
             d.cmd_dispatch(cb, groups, 1, 1);
         });
-        unsafe { d.free_descriptor_sets(g.descriptor_pool, &[set]) }.map_err(vkerr("vkFreeDescriptorSets"))?;
+        g.free_sets(&[set])?;
         r
     }
 }
@@ -861,11 +907,7 @@ impl Gpu {
             for k in kernels {
                 assert_eq!(buffers.len(), k.buffers, "buffer count");
                 assert_eq!(push.len() as u32, k.push_bytes, "push constant size");
-                let set_layouts = [k.set_layout];
-                let set = unsafe {
-                    d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.descriptor_pool).set_layouts(&set_layouts))
-                }
-                .map_err(vkerr("vkAllocateDescriptorSets"))?[0];
+                let set = self.allocate_set(k.set_layout)?;
                 sets.push(set);
                 let writes: Vec<_> = infos
                     .iter()
@@ -916,9 +958,21 @@ impl Gpu {
             })
         })();
         if !sets.is_empty() {
-            unsafe { d.free_descriptor_sets(self.descriptor_pool, &sets) }.map_err(vkerr("vkFreeDescriptorSets"))?;
+            self.free_sets(&sets)?;
         }
         result
+    }
+
+    fn allocate_set(&self, layout: vk::DescriptorSetLayout) -> Result<vk::DescriptorSet> {
+        let _guard = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let layouts = [layout];
+        let info = vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.descriptor_pool).set_layouts(&layouts);
+        Ok(unsafe { self.device.allocate_descriptor_sets(&info) }.map_err(vkerr("vkAllocateDescriptorSets"))?[0])
+    }
+
+    fn free_sets(&self, sets: &[vk::DescriptorSet]) -> Result<()> {
+        let _guard = self.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { self.device.free_descriptor_sets(self.descriptor_pool, sets) }.map_err(vkerr("vkFreeDescriptorSets"))
     }
 }
 

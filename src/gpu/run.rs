@@ -404,14 +404,24 @@ impl Lanes<'_> {
 }
 
 /// How many lanes of `skill_words` skill state words a batch should have on this device: as many as fit in 60 % of
-/// device memory and, for the staging buffer, half of the system memory it can see, in multiples of 4096, from
-/// 4096 to 65536. More lanes hide memory latency: on the RX 7900 XT the GPU steps 2208 races/s with 16384 lanes,
-/// 3494 with 32768 and 3809 with 65536, where the largest kernels have as many waves as their registers allow.
+/// the device memory this process can still have and, for the staging buffer, half of the system memory the device
+/// can see ([`Gpu::memory_available`]), in multiples of 4096, from 4096 to 65536, and no more than a buffer can hold
+/// ([`max_lanes`]). More lanes hide memory latency: on
+/// the RX 7900 XT the GPU steps 2208 races/s with 16384 lanes, 3494 with 32768 and 3809 with 65536, where the largest
+/// kernels have as many waves as their registers allow.
 pub fn batch_lanes(gpu: &Gpu, skill_words: usize) -> usize {
     let per_lane = ((layout::LANE_PLANES as usize + skill_words) * 4) as u64;
-    let (device, host) = gpu.memory_heaps();
+    let (device, host) = gpu.memory_available();
     let fit = (device / 10 * 6).min(host / 2) / per_lane;
-    ((fit as usize) / 4096 * 4096).clamp(4096, 65536)
+    ((fit as usize) / 4096 * 4096).clamp(4096, 65536).min(max_lanes(gpu, skill_words))
+}
+
+/// The most lanes of `skill_words` skill state words whose state buffers a kernel can address
+/// (`DeviceInfo::max_buffer_bytes`: 4 GB at most), in whole waves. A lobby of 18 runners with many skills has twice
+/// the skill state of one of 10, and 65536 lanes of it would not fit a buffer.
+pub fn max_lanes(gpu: &Gpu, skill_words: usize) -> usize {
+    let words = (layout::LANE_PLANES as usize).max(skill_words).max(1) as u64;
+    ((gpu.info.max_buffer_bytes / (words * 4)) as usize / 64 * 64).max(64)
 }
 
 /// A step kernel's own subgroup size, unless UMA_GPU_WAVE sets one for all (0: the device's default for kernels).

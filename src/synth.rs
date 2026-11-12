@@ -1,7 +1,7 @@
 //! Synthetic lobbies for differential tests (the GPU port against `sim::`) and fuzzing. Not game data: random
 //! stats, styles, aptitudes and skills from the era's skill table, on race instances whose course files are present.
 
-use crate::api::{HorseInput, RaceInput, SkillInput};
+use crate::api::{HorseInput, RaceInput, SkillInput, WizAlt};
 use crate::data::GameData;
 use crate::data::course::lane_path_name;
 
@@ -97,4 +97,95 @@ pub fn lobby(data: &GameData, instances: &[(i32, i32)], seed: u64, horses: usize
         horses,
         race_instance_id,
     }
+}
+
+/// [`lobby`] with the inputs it leaves at their defaults varied too, by lobby: teams (of three as in a Champions
+/// Meeting, of uneven sizes, or one horse alone), team ranks, the race type and time of day, final grades, win and
+/// fan counts, newspaper marks, more than one player horse, and for some horses an alternative Wit. The skill
+/// conditions, targets and ability values that read them run on no plain lobby. About one lobby in four stays plain.
+pub fn lobby_varied(data: &GameData, instances: &[(i32, i32)], seed: u64, horses: usize) -> RaceInput {
+    let mut x = lobby(data, instances, seed, horses);
+    // A generator of its own, so that the plain lobby of a seed stays what it was.
+    let mut r = Rng(seed ^ 0x7661_7269_6564);
+    let n = x.horses.len();
+    let teams = r.range(0, 3);
+    if teams != 0 {
+        // 1: teams of three. 2: teams of 1 to 5. 3: as 2, and some horses in no team.
+        let mut team = 1;
+        let mut left = 0;
+        for h in x.horses.iter_mut() {
+            if left == 0 {
+                team += 1;
+                left = if teams == 1 { 3 } else { r.range(1, 5) };
+            }
+            left -= 1;
+            h.team_id = if teams == 3 && r.range(0, 3) == 0 { 0 } else { team };
+            // Member ids repeat now and then (the member sort then meets ties).
+            h.team_member_id = r.range(1, 4);
+            h.team_rank = *r.pick(&[0, 0, 1, 20, 60, 120, 400]);
+        }
+        // Teams need not be in gate order.
+        for i in (1..n).rev() {
+            let j = (r.u64() % (i as u64 + 1)) as usize;
+            let (a, b) = (x.horses[i].team_id, x.horses[j].team_id);
+            x.horses[i].team_id = b;
+            x.horses[j].team_id = a;
+        }
+    }
+    if r.range(0, 1) == 1 {
+        x.race_type = *r.pick(&[1, 3, 5, 6, 7, 10, 13, 14, 16]);
+    }
+    if r.range(0, 1) == 1 {
+        x.time = r.range(1, 4);
+    }
+    let extras = r.range(0, 2);
+    for h in x.horses.iter_mut() {
+        if extras != 0 {
+            h.final_grade = r.range(0, 12) * 1500;
+            h.single_mode_win_count = r.range(0, 30);
+            h.fan_count = r.range(0, 8) * 40_000;
+            h.popularity_mark_rank = vec![r.range(0, n as i32), r.range(0, n as i32), r.range(0, n as i32)];
+            if r.range(0, 5) == 0 {
+                h.viewer_id = r.range(1, 3) as i64;
+            }
+        }
+        if extras == 2 && r.range(0, 2) == 0 {
+            h.wiz_alt = Some(WizAlt { wiz: r.range(300, 1500), mechanics: r.range(1, 255) as u8 });
+        }
+    }
+    if r.range(0, 3) == 0 {
+        // One or two horses with 33 to 44 skills: the GPU's skill walk reads 32 skills' sleep distances at a time,
+        // and its previous-details set has a bit for every skill from 31 on.
+        let before = x.horses.clone();
+        let mut skill_ids: Vec<i32> = data.skills.keys().copied().collect();
+        skill_ids.sort();
+        for _ in 0..r.range(1, 2) {
+            let h = &mut x.horses[r.range(0, n as i32 - 1) as usize];
+            let want = r.range(33, 44) as usize;
+            for _ in 0..200 {
+                if h.skills.len() >= want {
+                    break;
+                }
+                let id = *r.pick(&skill_ids);
+                if !h.skills.iter().any(|s| s.skill_id == id) {
+                    h.skills.push(SkillInput { skill_id: id, level: r.range(1, 5) });
+                }
+            }
+        }
+        // Kept only if the race still fits a GPU lane: passive skills add modifiers at the start, and a lane holds 24
+        // (8 one-time ones) per horse.
+        let mut race = crate::sim::race::init(&x, data);
+        race.record_frames = false;
+        crate::sim::tick::start(&mut race);
+        let fits = race.horses.iter().all(|h| {
+            let m = &h.skill_modifier_receiver;
+            m.modifier.iter().map(|(_, l)| l.len()).sum::<usize>() <= 24
+                && m.one_time_skill_modifier.iter().map(|(_, l)| l.len()).sum::<usize>() <= 8
+        });
+        drop(race);
+        if !fits {
+            x.horses = before;
+        }
+    }
+    x
 }

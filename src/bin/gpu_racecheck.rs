@@ -115,7 +115,7 @@ fn run(args: &Args) -> Result<bool, String> {
     let mut races: Vec<(String, RaceInput, DataEra)> = (args.first..args.first + args.races)
         .map(|k| {
             let seed = args.seed.wrapping_mul(1_000_003).wrapping_add(k);
-            (format!("synthetic {seed}"), synth::lobby(&datas[&DataEra::current()], &instances, seed, 0), DataEra::current())
+            (format!("synthetic {seed}"), synth::lobby_varied(&datas[&DataEra::current()], &instances, seed, 0), DataEra::current())
         })
         .collect();
     if let Some(dir) = &args.corpus {

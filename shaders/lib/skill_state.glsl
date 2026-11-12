@@ -130,10 +130,56 @@ void detail_stop(uint owner, uint s, uint d) {
     Ssetf(a + AD_COOL_DOWN_TIME, Pf(det + PD_DEFAULT_COOL_DOWN_TIME));
 }
 
+// ---- the sleep distance (skills::sleep_distance, which packs it; this must match it bit for bit)
+
+#define F32_INF uintBitsToFloat(0x7f800000u)
+
+// The distance from which a horse can be in phase p: its phase is that of its distance before its last move
+// (update_phase), so below this distance its phase is below p.
+float phase_start(int p) {
+    if (p <= 0) return -F32_INF;
+    if (p > 4) return F32_INF;
+    float t = r_phase_middle_start();
+    if (p >= 2 && r_phase_end_start() > t) t = r_phase_end_start();
+    if (p >= 3 && r_phase_last_start() > t) t = r_phase_last_start();
+    if (p >= 4 && r_phase_course_distance() > t) t = r_phase_course_distance();
+    return t;
+}
+
+// The distance below which skill s of horse h is dormant: skill_dormant's tests without the sentinels, each
+// wake (phase, distance) as one distance. -inf: not dormant; +inf: not enabled. Kept in the skill's sleep word
+// (PS_SLEEP) whenever its state changes: after its update, and when clear_skills stops its details.
+float skill_sleep_distance(uint h, uint s) {
+    uint sst = skill_state(h, s);
+    uint det0 = pd(h, s, 0u), det1 = pd(h, s, 1u);
+    uint a0 = P(det0 + PD_STATE), a1 = P(det1 + PD_STATE);
+    bool own0 = P(det0 + PD_IS_USE_DETAIL_COOL_DOWN) != 0u, own1 = P(det1 + PD_IS_USE_DETAIL_COOL_DOWN) != 0u;
+    bool live1 = own1 || (P(det1 + PD_PRE_FLAGS) & 1u) != 0u || (P(det1 + PD_MAIN_FLAGS) & 1u) != 0u;
+    if (!(Sf(sst) <= 0.0)) return -F32_INF;
+    if (Sb(a0 + AD_IS_ACTIVATED) || (live1 && Sb(a1 + AD_IS_ACTIVATED)) || own0 || own1) return -F32_INF;
+    if (!Sb(sst + 1u)) return F32_INF;
+    float sleep = F32_INF;
+    for (uint d = 0u; d < 2u; d++) {
+        if (d == 1u && !live1) continue;
+        uint det = d == 0u ? det0 : det1, a = d == 0u ? a0 : a1;
+        bool pre = (P(det + PD_PRE_FLAGS) & 1u) != 0u && Sb(a + AD_NEED_PRE);
+        if (!pre && (P(det + PD_MAIN_FLAGS) & 1u) == 0u) continue;
+        uint wake = a + (pre ? AD_PRE_WAKE_PHASE : AD_MAIN_WAKE_PHASE);
+        float st = phase_start(Si(wake)), wd = Sf(wake + 1u);
+        float t = st > wd ? st : wd;
+        t = t > -F32_INF ? t : -F32_INF;  // (a NaN wake: never dormant)
+        if (t < sleep) sleep = t;
+    }
+    return sleep;
+}
+
+void skill_refresh_sleep(uint h, uint s) { Ssetf(P(ps(h, s) + PS_SLEEP), skill_sleep_distance(h, s)); }
+
 // skill::clear_skills: a finished horse's details all stop (the skill list is kept).
 void clear_skills(uint h) {
     for (uint s = 0u; s < skill_count(h); s++) {
         for (uint d = 0u; d < 2u; d++) detail_stop(h, s, d);
+        skill_refresh_sleep(h, s);
     }
 }
 

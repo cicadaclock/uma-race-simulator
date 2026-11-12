@@ -525,7 +525,6 @@ uint probe_count = 0u;
 
 const uint NO_SENTINEL = 0xffffffffu;
 const int I32_MIN = int(0x80000000u), I32_MAX = 0x7fffffff;
-#define F32_INF uintBitsToFloat(0x7f800000u)
 
 // Rust's f32::max / min (a NaN loses).
 float rmax(float a, float b) { return is_nan32(a) ? b : (is_nan32(b) ? a : (a > b ? a : b)); }
@@ -605,9 +604,12 @@ bool term_wake(uint owner, uint pt, uint st, out int wp, out float wd) {
 // collection (below its wake, or its sentinel term false) is false and left as it is; otherwise its wake is
 // recomputed after the update. The sentinel is tested by the same loop (iteration -1), so trigger_update and the
 // term checks behind it stay inlined once.
-bool collection_update(uint owner, uint s, uint first, uint count, uint flags, uint wake, float dt, bool reserved) {
+// known: the caller holds this collection's wake phase and distance (kwp, kwd), read with the horse's phase and
+// distance by skill_dormant, and nothing has been stored since.
+bool collection_update(uint owner, uint s, uint first, uint count, uint flags, uint wake, float dt, bool reserved,
+                       bool known, int kwp, float kwd, int phase, float distance) {
     if ((flags & 1u) == 0u) return false;
-    if (!reserved && collection_asleep(owner, wake)) return false;
+    if (!reserved && (known ? (phase < kwp || distance < kwd) : collection_asleep(owner, wake))) return false;
     bool any_empty = (flags & 2u) != 0u, lot_other = (flags & 4u) != 0u;
     uint sentinel = S(wake + 2u);
     bool any = any_empty;
@@ -1043,8 +1045,10 @@ void ability_add_time(uint pa, float extra) {
 
 // Additional activations earned this frame (counted against the cap).
 int calc_additional_activate_count(uint owner, uint s, uint pa) {
-    uint aa = P(pa + PA_STATE);
     uint kind = P(pa + PA_AA_KIND);
+    // Most abilities have none: nothing of the state is read for them.
+    if (kind != 1u && kind != 2u) return 0;
+    uint aa = P(pa + PA_STATE);
     int mx = Pi(pa + PA_AA_MAX), count = Si(aa + AA_AA_COUNT);
     if (kind == 1u) {
         if (h_ocu_changed(owner) && count < mx) {
@@ -1172,11 +1176,14 @@ bool detail_update_skill(uint owner, uint s, uint d, float dt) {
 }
 
 // Checks the triggers and activates the detail. The precondition latches. One collection_update call for both
-// (precondition, then condition), so it is inlined once.
-bool detail_update_trigger_and_activate(uint owner, uint s, uint d, float dt) {
-    bool reserved = detail_is_reserved(owner, s, d);
+// (precondition, then condition), so it is inlined once. fresh: need_pre and the wake of the detail's next
+// collection (kwp, kwd) are as skill_dormant read them (SkillRead).
+bool detail_update_trigger_and_activate(uint owner, uint s, uint d, float dt, bool reserved_any, bool fresh, bool kpre,
+                                        int kwp, float kwd, int phase, float distance) {
+    bool reserved = reserved_any && detail_is_reserved(owner, s, d);
     uint det = pd(owner, s, d), a = P(det + PD_STATE);
-    bool check_pre = !reserved && Sb(a + AD_NEED_PRE);
+    bool need_pre = fresh ? kpre : Sb(a + AD_NEED_PRE);
+    bool check_pre = !reserved && need_pre;
     if (!check_pre && (P(det + PD_MAIN_FLAGS) & 1u) == 0u) return false;
     for (uint slot = check_pre ? 0u : 1u; slot < 2u; slot++) {
         bool pre = slot == 0u;
@@ -1184,7 +1191,10 @@ bool detail_update_trigger_and_activate(uint owner, uint s, uint d, float dt) {
         uint count = P(det + (pre ? PD_PRE_COUNT : PD_MAIN_COUNT));
         uint flags = P(det + (pre ? PD_PRE_FLAGS : PD_MAIN_FLAGS));
         uint wake = a + (pre ? AD_PRE_WAKE_PHASE : AD_MAIN_WAKE_PHASE);
-        if (!collection_update(owner, s, first, count, flags, wake, dt, reserved)) return false;
+        // The wake read is the next collection's: the precondition's while it is pending. After a precondition has
+        // been updated the condition's is read again.
+        bool known = fresh && pre == need_pre;
+        if (!collection_update(owner, s, first, count, flags, wake, dt, reserved, known, kwp, kwd, phase, distance)) return false;
         if (pre) Ssetb(a + AD_NEED_PRE, false);
     }
     detail_activate(owner, s, d);
@@ -1201,71 +1211,110 @@ bool detail_check_cool_down(uint a, float dt) {
     return cd <= 0.0;
 }
 
-// is_dormant: an update would change nothing. No previous-frame details or reserved skills (they change every
-// skill's update), no cooldown, no active detail or detail with its own cooldown, and each detail's next
-// collection (the precondition while it is pending) is empty or below its wake, or the skill is not enabled. A
-// collection whose sentinel decides is left to collection_update, which tests it first.
-// is_dormant's tests on the horse: no previous details to drop and no reserved skills.
-bool skills_quiet(uint owner) {
-    return list_count(P(ph(owner) + PH_PREV_DETAILS)) == 0u && list_count(P(ph(owner) + PH_RESERVED_IDS)) == 0u;
-}
+// What skill_dormant read of a skill, for skill_update: the cooldown, the enable flag, and of detail 0 whether it
+// is active, whether its precondition is pending and the wake phase and distance of its next collection.
+struct SkillRead {
+    float cd;
+    bool enable;
+    bool act0;
+    bool pre0;
+    int wp0;
+    float wd0;
+};
 
-// is_dormant's tests on the skill, for a quiet horse at this phase and distance (they do not change in the skill
-// stages). Every state word it may need is read first, both wakes of each detail included: each read is a trip to
-// memory, a wave has few others to run meanwhile, and reads issued together overlap.
-bool skill_dormant(uint owner, uint s, int phase, float distance) {
+// Whether a detail has a precondition, a condition, its own cooldown. A detail with none of them (the unused
+// second detail of most skills) never activates: nothing of its state is read.
+bool detail_has_pre(uint det) { return (P(det + PD_PRE_FLAGS) & 1u) != 0u; }
+bool detail_has_main(uint det) { return (P(det + PD_MAIN_FLAGS) & 1u) != 0u; }
+bool detail_own_cd(uint det) { return P(det + PD_IS_USE_DETAIL_COOL_DOWN) != 0u; }
+bool detail_live(uint det) { return detail_own_cd(det) || detail_has_pre(det) || detail_has_main(det); }
+
+// is_dormant's tests on the skill at this phase and distance of the horse (they do not change in the skill
+// stages), without the sentinel: no cooldown, no active detail or detail with its own cooldown, and each detail's
+// next collection (the precondition while it is pending) is empty or below its wake, or the skill is not enabled.
+// A collection that only its sentinel keeps asleep counts as awake here: skill_update reaches the sentinel's test
+// (in collection_update) without reading or storing anything else, so the update of such a skill costs no more
+// than the test would here, and the condition terms stay inlined once.
+//
+// The state words are read first and together: each read is a trip to memory, a wave has few others to run
+// meanwhile, and reads issued together overlap. Which words exist is the program's: the pending flag and the
+// precondition's wake only for a detail with a precondition (is_need_pre_trigger_check is never set without one),
+// the condition's wake only with a condition, detail 1 only if it is live.
+bool skill_dormant(uint owner, uint s, int phase, float distance, out SkillRead r) {
     uint sst = skill_state(owner, s);
     uint det0 = pd(owner, s, 0u), det1 = pd(owner, s, 1u);
     uint a0 = P(det0 + PD_STATE), a1 = P(det1 + PD_STATE);
-    float cd = Sf(sst);
-    bool enable = Sb(sst + 1u);
-    bool act0 = Sb(a0 + AD_IS_ACTIVATED), act1 = Sb(a1 + AD_IS_ACTIVATED);
-    bool pre0 = Sb(a0 + AD_NEED_PRE), pre1 = Sb(a1 + AD_NEED_PRE);
-    int pp0 = Si(a0 + AD_PRE_WAKE_PHASE), mp0 = Si(a0 + AD_MAIN_WAKE_PHASE);
-    int pp1 = Si(a1 + AD_PRE_WAKE_PHASE), mp1 = Si(a1 + AD_MAIN_WAKE_PHASE);
-    float pw0 = Sf(a0 + AD_PRE_WAKE_DISTANCE), mw0 = Sf(a0 + AD_MAIN_WAKE_DISTANCE);
-    float pw1 = Sf(a1 + AD_PRE_WAKE_DISTANCE), mw1 = Sf(a1 + AD_MAIN_WAKE_DISTANCE);
-    if (!(cd <= 0.0)) return false;
-    for (uint d = 0u; d < 2u; d++) {
-        uint det = d == 0u ? det0 : det1;
-        if ((d == 0u ? act0 : act1) || P(det + PD_IS_USE_DETAIL_COOL_DOWN) != 0u) return false;
-        if (!enable) continue;
-        bool pre = d == 0u ? pre0 : pre1;
-        if ((P(det + (pre ? PD_PRE_FLAGS : PD_MAIN_FLAGS)) & 1u) == 0u) continue;
-        int wp = pre ? (d == 0u ? pp0 : pp1) : (d == 0u ? mp0 : mp1);
-        float wd = pre ? (d == 0u ? pw0 : pw1) : (d == 0u ? mw0 : mw1);
-        if (!(phase < wp || distance < wd)) return false;  // collection_asleep
+    bool has_pre0 = detail_has_pre(det0), has_main0 = detail_has_main(det0);
+    bool has_pre1 = detail_has_pre(det1), has_main1 = detail_has_main(det1);
+    bool live1 = detail_live(det1);
+    r.cd = Sf(sst);
+    r.enable = Sb(sst + 1u);
+    r.act0 = Sb(a0 + AD_IS_ACTIVATED);
+    r.pre0 = false;
+    int pp0 = 0, mp0 = 0, pp1 = 0, mp1 = 0;
+    float pw0 = 0.0, mw0 = 0.0, pw1 = 0.0, mw1 = 0.0;
+    bool act1 = false, pre1 = false;
+    if (has_pre0) {
+        r.pre0 = Sb(a0 + AD_NEED_PRE);
+        pp0 = Si(a0 + AD_PRE_WAKE_PHASE);
+        pw0 = Sf(a0 + AD_PRE_WAKE_DISTANCE);
     }
+    if (has_main0) {
+        mp0 = Si(a0 + AD_MAIN_WAKE_PHASE);
+        mw0 = Sf(a0 + AD_MAIN_WAKE_DISTANCE);
+    }
+    if (live1) {
+        act1 = Sb(a1 + AD_IS_ACTIVATED);
+        if (has_pre1) {
+            pre1 = Sb(a1 + AD_NEED_PRE);
+            pp1 = Si(a1 + AD_PRE_WAKE_PHASE);
+            pw1 = Sf(a1 + AD_PRE_WAKE_DISTANCE);
+        }
+        if (has_main1) {
+            mp1 = Si(a1 + AD_MAIN_WAKE_PHASE);
+            mw1 = Sf(a1 + AD_MAIN_WAKE_DISTANCE);
+        }
+    }
+    r.wp0 = r.pre0 ? pp0 : mp0;
+    r.wd0 = r.pre0 ? pw0 : mw0;
+    if (!(r.cd <= 0.0)) return false;
+    if (r.act0 || act1 || detail_own_cd(det0) || detail_own_cd(det1)) return false;
+    if (!r.enable) return true;
+    if ((r.pre0 || has_main0) && !(phase < r.wp0 || distance < r.wd0)) return false;
+    if ((pre1 || has_main1) && !(phase < (pre1 ? pp1 : mp1) || distance < (pre1 ? pw1 : mw1))) return false;
     return true;
 }
 
 // update_awake_skill: active details run; otherwise the skill cooldown ticks and the first detail whose trigger fires
 // activates. Details with their own cooldown are handled at the end. Written as one loop over (pass, detail) with one
 // call each of detail_update_skill and detail_update_trigger_and_activate, so each is inlined once.
-
-// update_awake_skill (the caller has found the skill not dormant).
-void skill_update(uint owner, uint s, float dt) {
-    uint prev = P(ph(owner) + PH_PREV_DETAILS);
-    if (h_is_complete_first_update(owner) && list_count(prev) > 0u) {
-        for (uint d = 0u; d < 2u; d++) {
-            for (uint k = 0u; k < list_count(prev); k++) {
-                if (list_get(prev, k) == detail_code(s, d)) {
-                    list_remove_at(prev, k);
-                    break;
+//
+// own_prev: the previous-details list may hold this skill's details; reserved_any: the horse has reserved skills
+// (both from skills_update_group). r: what skill_dormant read; detail 0's part is used in pass 0, where nothing of
+// the detail has been stored since.
+void skill_update(uint owner, uint s, float dt, bool own_prev, bool reserved_any, int phase, float distance, SkillRead r) {
+    if (own_prev) {
+        uint prev = P(ph(owner) + PH_PREV_DETAILS);
+        if (h_is_complete_first_update(owner) && list_count(prev) > 0u) {
+            for (uint d = 0u; d < 2u; d++) {
+                for (uint k = 0u; k < list_count(prev); k++) {
+                    if (list_get(prev, k) == detail_code(s, d)) {
+                        list_remove_at(prev, k);
+                        break;
+                    }
                 }
             }
         }
     }
-    bool any_normal_active = false;
-    for (uint d = 0u; d < 2u; d++) {
-        uint det = pd(owner, s, d);
-        if (P(det + PD_IS_USE_DETAIL_COOL_DOWN) == 0u && Sb(P(det + PD_STATE) + AD_IS_ACTIVATED)) any_normal_active = true;
-    }
+    uint det0 = pd(owner, s, 0u), det1 = pd(owner, s, 1u);
+    bool own0 = detail_own_cd(det0), own1 = detail_own_cd(det1);
+    bool live1 = detail_live(det1);
+    bool any_normal_active = !own0 && r.act0;
+    if (live1 && !own1 && Sb(P(det1 + PD_STATE) + AD_IS_ACTIVATED)) any_normal_active = true;
     uint sst = skill_state(owner, s);
-    bool enable = Sb(sst + 1u);
     bool ready = false;
     if (!any_normal_active) {
-        float cd = Sf(sst);
+        float cd = r.cd;
         if (0.0 < cd) {
             cd -= dt;
             if (cd < 0.0) cd = 0.0;
@@ -1279,14 +1328,15 @@ void skill_update(uint owner, uint s, float dt) {
     for (uint it = 0u; it < 4u; it++) {
         uint d = it & 1u;
         bool own_cd = it >= 2u;
-        uint det = pd(owner, s, d), a = P(det + PD_STATE);
-        if ((P(det + PD_IS_USE_DETAIL_COOL_DOWN) != 0u) != own_cd) continue;
-        bool is_active = Sb(a + AD_IS_ACTIVATED);
+        if ((d == 0u ? own0 : own1) != own_cd || (d == 1u && !live1)) continue;
+        uint det = d == 0u ? det0 : det1, a = P(det + PD_STATE);
+        bool fresh = it == 0u;
+        bool is_active = fresh ? r.act0 : Sb(a + AD_IS_ACTIVATED);
         bool run = false, trigger = false;
         if (!own_cd) {
             if (any_normal_active) {
                 run = is_active;
-            } else if (ready && !activated_one && (enable || detail_is_reserved(owner, s, d))) {
+            } else if (ready && !activated_one && (r.enable || (reserved_any && detail_is_reserved(owner, s, d)))) {
                 trigger = !is_active;
             }
         } else if (is_active) {
@@ -1296,7 +1346,7 @@ void skill_update(uint owner, uint s, float dt) {
         }
         if (run) {
             if (detail_update_skill(owner, s, d, dt) && !own_cd) Ssetf(sst, Pf(det + PD_DEFAULT_COOL_DOWN_TIME));
-        } else if (trigger && detail_update_trigger_and_activate(owner, s, d, dt)) {
+        } else if (trigger && detail_update_trigger_and_activate(owner, s, d, dt, reserved_any, fresh, r.pre0, r.wp0, r.wd0, phase, distance)) {
             if (!own_cd) activated_one = true;
             if (!own_cd || P(det + PD_IS_NOT_ACTIVATE_SKILL) == 0u) add_prev_activate_detail(owner, s, d);
         }
@@ -1339,29 +1389,59 @@ void update_random_activate_skill_id_list(uint owner) {
     }
 }
 
-// The two update groups: priority 1 (SkillsFirst), then priority 0 (SkillsSecond, then the random reservation).
-// One update group: the skills of priority 1 (SkillsFirst) or 0 (SkillsSecond), in skill order.
-// The horse's skills of this priority, each updated unless dormant. Whether the horse is quiet is read once and
-// again after each update (an update can add a previous detail or a reservation; a dormant skill changes nothing).
+// One update group: the horse's skills of priority 1 (SkillsFirst) or 0 (SkillsSecond), in skill order, each updated
+// unless the update would change nothing.
+//
+// The CPU updates every skill of a horse that has previous-frame details or reserved skills, dormant or not. On a
+// dormant skill that update does two things only: it takes the skill's own details off the previous-details list,
+// and it activates detail 0 if the skill is reserved. So a dormant skill is skipped here unless the horse has
+// reserved skills (rare: ability types 36 / 37) or the list holds one of the skill's details. Which skills the
+// list holds is read once, before the walk, as a set (bit s of a word; bit 31 for every skill from 31 on): during
+// the walk a skill's details enter the list only in that skill's own update (add_prev_activate_detail), so the set
+// can only be too large, which costs an update that changes nothing. The reserved list changes only after the walk
+// (update_random_activate_skill_id_list).
+//
+// Which skills are dormant is first read from their sleep distances, 32 at a time: one word each, next to each
+// other in the horse's block, so the reads go out together and a wave waits for memory once per 32 skills instead
+// of once per skill. A skill below its sleep distance is dormant. The others take skill_dormant's full test (a
+// collection that only its sentinel keeps asleep, a phase a step behind its distance), and after an update the
+// skill's sleep distance is computed again: an update only changes its own skill's state.
 void skills_update_group(uint owner, int priority, float dt) {
     uint list = P(ph(owner) + (priority == 1 ? PH_PRIO1 : PH_PRIO0));
     uint n = P(ph(owner) + (priority == 1 ? PH_PRIO1_COUNT : PH_PRIO0_COUNT));
+    uint sleep = P(ph(owner) + (priority == 1 ? PH_PRIO1_SLEEP : PH_PRIO0_SLEEP));
     int phase = h_phase(owner);
     float distance = h_distance(owner);
-    bool quiet = skills_quiet(owner);
-    for (uint k = 0u; k < n; k++) {
-        uint s = P(list + k);
+    uint prev = P(ph(owner) + PH_PREV_DETAILS);
+    bool reserved_any = list_count(P(ph(owner) + PH_RESERVED_IDS)) != 0u;
+    // Bit s: skill s may be on the list; bit 31 stands for every skill from 31 on.
+    uint in_prev = 0u;
+    for (uint k = 0u; k < list_count(prev); k++) in_prev |= 1u << min(list_get(prev, k) / 2u, 31u);
+    for (uint k0 = 0u; k0 < n; k0 += 32u) {
+        uint asleep = 0u;
+        [[unroll]] for (uint j = 0u; j < 32u; j++) {
+            if (k0 + j < n && distance < Sf(sleep + k0 + j)) asleep |= 1u << j;
+        }
+        uint m = min(32u, n - k0);
+        for (uint j = 0u; j < m; j++) {
+            uint s = P(list + k0 + j);
 #if defined(SKILLS_PROBE) && SKILLS_PROBE == 1
-        probe_count += s;
-        continue;
+            probe_count += s + (asleep >> j & 1u);
+            continue;
 #endif
-        if (quiet && skill_dormant(owner, s, phase, distance)) continue;
+            bool own_prev = (in_prev >> min(s, 31u) & 1u) != 0u;
+            bool skippable = !reserved_any && !own_prev;
+            if (skippable && (asleep >> j & 1u) != 0u) continue;
+            SkillRead r;
+            bool dormant = skill_dormant(owner, s, phase, distance, r);
+            if (dormant && skippable) continue;
 #if defined(SKILLS_PROBE) && SKILLS_PROBE == 2
-        probe_count++;
-        continue;
+            probe_count++;
+            continue;
 #endif
-        skill_update(owner, s, dt);
-        quiet = skills_quiet(owner);
+            skill_update(owner, s, dt, own_prev, reserved_any, phase, distance, r);
+            skill_refresh_sleep(owner, s);
+        }
     }
 }
 
