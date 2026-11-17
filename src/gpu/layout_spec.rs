@@ -161,6 +161,16 @@ pub const FIELDS: &[FieldSpec] = &[
 
     // ---- horse
     horse("distance", Kind::F32, 1),
+    // Analysis outputs. sim::positioning (HorseInput::track_positioning): tracked, ahead at the start of this step,
+    // phases entered, a bit per entered phase when ahead. The rushed spans of record::record_spans: one open (start),
+    // and the sum of the closed ones' lengths in their order.
+    horse("track_positioning", Kind::Bool, 1),
+    horse("positioning_ahead", Kind::Bool, 1),
+    horse("positioning_entered", Kind::I32, 1),
+    horse("positioning_bits", Kind::U32, 1),
+    horse("rushed_open", Kind::Bool, 1),
+    horse("rushed_start", Kind::F32, 1),
+    horse("rushed_seconds", Kind::F32, 1),
     horse("cur_order", Kind::I32, 1),
     horse("prev_order", Kind::I32, 1),
     horse("is_finished", Kind::Bool, 1),

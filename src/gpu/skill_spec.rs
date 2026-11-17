@@ -165,9 +165,12 @@ pub const RECORDS: &[(&str, &[&str])] = &[
         "PR",
         &[
             "horse_count",
-            // 1: a horse has observed or muted skills (not supported on the GPU)
+            // 1: a horse has observed or muted skills; PR_FLAG_LIVE: a horse has a live skill (its observation words
+            // are in the state)
             "flags",
             "state_words",
+            // state words from 0 that hold every skill's counters (SC records), in horse and skill order
+            "counter_words",
             "corner_count",
             "grade",
             "race_id",
@@ -197,6 +200,10 @@ pub const RECORDS: &[(&str, &[&str])] = &[
         &[
             "skill_count",
             "skills",
+            // the skill whose records are in the lane's state, at LIVE_TAG offsets (gpu::skills::live_skill), else
+            // NO_LIVE_SKILL; and the tagged offset of its skill record, which takes the place of its entry in skills
+            "live_skill",
+            "live_ps",
             // state offsets of this horse's lists: count, then entries
             "used_ids",
             "prev_details",
@@ -251,6 +258,14 @@ pub const RECORDS: &[(&str, &[&str])] = &[
             // which the skill is dormant, a function of the skill's state that the GPU keeps up to date and the
             // packer computes (skills::sleep_distance). -inf: not dormant; +inf: not enabled.
             "sleep",
+            // HorseInput's analysis hooks: OBS_OBSERVED, OBS_SILENT (observed and muted: absent to the rest of the
+            // race), OBS_MUTED (no effects); with PR_FLAG_LIVE, the state offset of that word, so that a lane's muted
+            // skills leave its program as it is
+            "observation",
+            // state offset of an observed skill's own generator (NET_RANDOM_WORDS words), else NO_OWN_RNG
+            "own_rng",
+            // state offset of the skill's counters (SC)
+            "counters",
         ],
     ),
     // Program: a skill detail.
@@ -330,6 +345,9 @@ pub const RECORDS: &[(&str, &[&str])] = &[
             "main_wake_sentinel",
         ],
     ),
+    // State: a skill's counters, an analysis output: its skill events (each detail activation) and its effect spans
+    // (each activation of a detail that activates the skill).
+    ("SC", &["events", "spans"]),
     // State: an ability. Modifier handles are runs of consecutive modifier ids (one per activation).
     ("AA", &["value_on_activate", "additional_activate_count", "aa_count", "run_count", "runs"]),
 ];

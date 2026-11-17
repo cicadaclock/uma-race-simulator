@@ -81,7 +81,8 @@ pub struct Gpu {
     /// The float modes requested in every kernel (the supported subset of everything).
     pub modes: FloatModes,
     /// Whether `fma()` rounds once, per width (Vulkan allows two roundings). Passed to every kernel as the
-    /// specialization constants `UMA_FMA32_FUSED` (id 0) and `UMA_FMA64_FUSED` (id 1).
+    /// specialization constants `UMA_FMA32_FUSED` (id 0) and `UMA_FMA64_FUSED` (id 1); `UMA_LIVE_SLOTS` (id 2) is set per
+    /// kernel set ([`Gpu::kernels_specialized`]).
     pub fma32_fused: bool,
     pub fma64_fused: bool,
     /// Compiled pipelines, kept between runs in `cache_path` (the driver ignores data from another device or
@@ -703,6 +704,12 @@ impl Gpu {
     /// [`Gpu::kernels`] with a subgroup size for each (`waves[i]`; 0 or missing: `wave`). A size the device cannot
     /// require for compute kernels is ignored.
     pub fn kernels_sized(&self, list: &[(&[u8], usize, u32)], waves: &[u32]) -> Result<Vec<Kernel<'_>>> {
+        self.kernels_specialized(list, waves, false)
+    }
+
+    /// [`Gpu::kernels_sized`] with the specialization constant `UMA_LIVE_SLOTS` (id 2) set to `live`: kernels for
+    /// lanes that may hold a live skill (`gpu::skills::PR_FLAG_LIVE`).
+    pub fn kernels_specialized(&self, list: &[(&[u8], usize, u32)], waves: &[u32], live: bool) -> Result<Vec<Kernel<'_>>> {
         let d = &self.device;
         let mut parts = Vec::new();
         for &(spirv_bytes, buffers, push_bytes) in list {
@@ -729,7 +736,7 @@ impl Gpu {
             let layout = unsafe { d.create_pipeline_layout(&lci, None) }.map_err(vkerr("vkCreatePipelineLayout"))?;
             parts.push((module, set_layout, layout, buffers, push_bytes, patch));
         }
-        let spec_data: [vk::Bool32; 2] = [self.fma32_fused as vk::Bool32, self.fma64_fused as vk::Bool32];
+        let spec_data: [vk::Bool32; 3] = [self.fma32_fused as vk::Bool32, self.fma64_fused as vk::Bool32, live as vk::Bool32];
         let cache = self.pipeline_cache;
         let pipelines: Vec<std::result::Result<vk::Pipeline, String>> = std::thread::scope(|sc| {
             let handles: Vec<_> = parts
@@ -749,6 +756,7 @@ impl Gpu {
                         let spec_map = [
                             vk::SpecializationMapEntry { constant_id: 0, offset: 0, size: 4 },
                             vk::SpecializationMapEntry { constant_id: 1, offset: 4, size: 4 },
+                            vk::SpecializationMapEntry { constant_id: 2, offset: 8, size: 4 },
                         ];
                         let spec = vk::SpecializationInfo::default().map_entries(&spec_map).data(as_bytes(&spec_data));
                         let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(wave);

@@ -29,11 +29,67 @@ fn same(a: &HorseResult, b: &HorseResult) -> bool {
         && a.defeat == b.defeat
 }
 
+/// `--outcomes`: `GpuSim::outcomes_with_report` against `simulate::cpu_outcome` for every race: the results, and every
+/// horse's skill counts, rushed seconds and positioning bits.
+fn check_outcomes(gs: &GpuSim, data: &GameData, inputs: &[RaceInput]) -> Result<(), String> {
+    let t = Instant::now();
+    let (got, report) = gs.outcomes_with_report(inputs)?;
+    println!(
+        "{} races: {} on the GPU ({} lobbies), {} on the CPU, {} flagged; {:.2} s",
+        inputs.len(),
+        report.gpu_races,
+        report.lobbies,
+        report.cpu_races,
+        report.faulted,
+        t.elapsed().as_secs_f64()
+    );
+    let hooked = inputs.iter().filter(|x| x.horses.iter().any(|h| !h.observed_skills.is_empty() || h.track_positioning)).count();
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let chunk = inputs.len().div_ceil(threads);
+    let want: Vec<uma_race_sim::gpu::simulate::RaceOutcome> = std::thread::scope(|s| {
+        let workers: Vec<_> =
+            inputs.chunks(chunk).map(|c| s.spawn(move || c.iter().map(|x| uma_race_sim::gpu::simulate::cpu_outcome(x, data)).collect::<Vec<_>>())).collect();
+        workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+    });
+    let (mut bad, mut fired, mut rushed, mut ahead) = (0usize, 0u64, 0usize, 0usize);
+    for (k, (g, w)) in got.iter().zip(&want).enumerate() {
+        let results_same = g.results.len() == w.results.len() && g.results.iter().zip(&w.results).all(|(a, b)| same(a, b));
+        let horses_same = g.horses.len() == w.horses.len()
+            && g.horses.iter().zip(&w.horses).all(|(a, b)| {
+                a.skills == b.skills && a.rushed_seconds.to_bits() == b.rushed_seconds.to_bits() && a.positioning_bits == b.positioning_bits
+            });
+        if !(results_same && horses_same) {
+            if bad < 5 {
+                println!("  DIFFERS race {k}: results {results_same}, outcomes {horses_same}");
+                for (h, (a, b)) in g.horses.iter().zip(&w.horses).enumerate() {
+                    if a != b {
+                        let diff: Vec<_> = a.skills.iter().zip(&b.skills).filter(|(x, y)| x != y).take(3).collect();
+                        println!("    horse {h}: GPU rushed {} bits {} / CPU rushed {} bits {}; skills {:?}", a.rushed_seconds, a.positioning_bits, b.rushed_seconds, b.positioning_bits, diff);
+                    }
+                }
+            }
+            bad += 1;
+        }
+        for o in &w.horses {
+            fired += o.skills.iter().map(|c| c.spans as u64).sum::<u64>();
+            rushed += (o.rushed_seconds > 0.0) as usize;
+            ahead += (o.positioning_bits != 0) as usize;
+        }
+    }
+    println!(
+        "Outcomes: {} of {} races identical ({hooked} with analysis hooks; {fired} effect spans, {rushed} horses rushed, {ahead} horses ahead entering a phase)",
+        inputs.len() - bad,
+        inputs.len()
+    );
+    if bad == 0 { Ok(()) } else { Err(format!("{bad} races differ")) }
+}
+
 fn main() -> Result<(), String> {
     let mut lobbies = 4usize;
     let mut seeds = 1024usize;
     let mut batch = None;
     let mut seed = 1u64;
+    let mut outcomes = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut val = || args.next().ok_or(format!("{a} needs a value"));
@@ -42,7 +98,8 @@ fn main() -> Result<(), String> {
             "--seeds" => seeds = val()?.parse().map_err(|_| "--seeds N")?,
             "--batch" => batch = Some(val()?.parse().map_err(|_| "--batch B")?),
             "--seed" => seed = val()?.parse().map_err(|_| "--seed S")?,
-            _ => return Err("usage: gpu_results [--lobbies L] [--seeds N] [--seed S] [--batch B]".into()),
+            "--outcomes" => outcomes = true,
+            _ => return Err("usage: gpu_results [--lobbies L] [--seeds N] [--seed S] [--batch B] [--outcomes]".into()),
         }
     }
     let data = GameData::load(std::path::Path::new(uma_race_sim::data::DATA_DIR), DataEra::current())?;
@@ -81,6 +138,9 @@ fn main() -> Result<(), String> {
     let mut gs = GpuSim::new(&gpu, &data)?;
     gs.batch = batch;
     println!("Kernels built in {:.1} s", t.elapsed().as_secs_f64());
+    if outcomes {
+        return check_outcomes(&gs, &data, &inputs);
+    }
     let t = Instant::now();
     let (got, report) = gs.results_with_report(&inputs)?;
     let gpu_time = t.elapsed();

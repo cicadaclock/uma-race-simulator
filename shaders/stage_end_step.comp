@@ -11,6 +11,7 @@
 #include "queries.glsl"
 #include "course_buffer.glsl"
 #include "end_step.glsl"
+#include "analysis.glsl"
 
 layout(local_size_x = 64) in;
 layout(push_constant) uniform Push { uint lanes; float dt; } pc;
@@ -21,7 +22,9 @@ void main() {
     st_lanes = pc.lanes;
     if (r_race_done()) return;  // the race ended in an earlier step
     bool is_end = r_frame_all_finished();
+    positioning_after_step();
     end_step(is_end);
+    record_rushed_spans();
     if (exact_unsettled) set_r_gpu_fault(r_gpu_fault() | FAULT_EXACT);
     // A race a kernel has flagged is run again on the CPU whatever happens to it here, so it ends now: left
     // running, it could keep its whole batch stepping long after the others have ended.

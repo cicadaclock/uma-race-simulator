@@ -3,8 +3,9 @@
 //
 // The CPU skips skills and conditions that are certainly idle (the skill walk, `is_dormant`, a condition's wake
 // thresholds). Updating them anyway changes nothing but the `is_activated` of pure terms, which nothing reads and
-// which neither side keeps, so this follows the plain update. Not supported: observed and muted skills (the program
-// flags them and the kernel faults). Skill events (the recording) are not produced.
+// which neither side keeps, so this follows the plain update. Skill events and spans are counted per skill (SC), not
+// recorded. Observed skills draw from their own generators (rng_stream); silent ones are absent to the rest of the
+// race, and muted ones have no effects (HorseInput::observed_skills, muted_skills).
 //
 // Needs exact.glsl, race_state.glsl, net_random.glsl, sort.glsl, modifiers.glsl, queries.glsl, stats.glsl,
 // skill_layout.glsl and skill_state.glsl.
@@ -13,6 +14,15 @@
 #define UMA_SKILLS_GLSL
 
 // ---- small helpers
+
+// PS_OBSERVATION bits (gpu::skills)
+const uint OBS_OBSERVED = 1u, OBS_SILENT = 2u, OBS_MUTED = 4u;
+
+uint skill_observation(uint h, uint s) {
+    uint w = P(ps(h, s) + PS_OBSERVATION);
+    return UMA_LIVE_SLOTS && (P(PR_FLAGS) & PR_FLAG_LIVE) != 0u ? S(w) : w;
+}
+bool skill_silent(uint h, uint s) { return (skill_observation(h, s) & OBS_SILENT) != 0u; }
 
 bool check_value(int lh, uint op, int rh) {
     if (op == 0u) return lh == rh;
@@ -279,10 +289,11 @@ int value_lh(uint owner, uint kind, uint pt) {
 
 // ---- checks
 
-// Whether skill id `id` is among horse j's skills.
-bool has_skill(uint j, int id) {
+// Whether horse j holds skill `id` for owner's same-skill count: a silent skill counts only for its own owner, whose
+// race it is watching.
+bool counts_as_holder(uint j, int id, uint owner) {
     for (uint s = 0u; s < skill_count(j); s++) {
-        if (skill_id(j, s) == id) return true;
+        if (skill_id(j, s) == id) return j == owner || !skill_silent(j, s);
     }
     return false;
 }
@@ -450,7 +461,7 @@ bool check_activate(uint owner, uint s, uint pt, uint st, bool was_activated, bo
             int id = skill_id(owner, s);
             for (uint j = 0u; j < uint(r_num_horses()); j++) {
                 if (!h_is_skill_initialized(j)) return false;
-                if (has_skill(j, id)) Sseti(st + 1u, Si(st + 1u) + 1);
+                if (counts_as_holder(j, id, owner)) Sseti(st + 1u, Si(st + 1u) + 1);
             }
             Ssetb(st + 2u, true);
         }
@@ -961,8 +972,9 @@ float ability_value(uint owner, uint pa) {
     return mul * base;
 }
 
-// ability::activate: targets (may draw), value (may draw), the additional-activation gate, then the effects.
-void ability_activate(uint owner, uint det, uint pa, bool is_additional) {
+// ability::activate: targets (may draw), value (may draw), the additional-activation gate, then the effects, which a
+// muted skill does not have (except types 36 / 37, whose modifier feeds a draw). s is the owner's skill.
+void ability_activate(uint owner, uint s, uint det, uint pa, bool is_additional) {
     calc_targets(owner, pa);
     uint aa = P(pa + PA_STATE);
     float v = ability_value(owner, pa);
@@ -974,6 +986,7 @@ void ability_activate(uint owner, uint det, uint pa, bool is_additional) {
         Sset(aa + AA_ADDITIONAL_ACTIVATE_COUNT, S(aa + AA_ADDITIONAL_ACTIVATE_COUNT) + 1u);
     }
     int type = Pi(pa + PA_TYPE);
+    if (type != 36 && type != 37 && (skill_observation(owner, s) & OBS_MUTED) != 0u) return;
     float time = Sf(P(det + PD_STATE) + AD_LEFT_TIME);
     // The modifiers of the type, pushed below by one push_modifier call (inlined once): n of them, the first with
     // param, set_kind, one_time, value and time; 28 adds the lane-move flag, 32 is every stat in order.
@@ -1102,6 +1115,7 @@ bool detail_is_reserved(uint owner, uint s, uint d) {
 }
 
 void add_prev_activate_detail(uint owner, uint s, uint d) {
+    if (skill_silent(owner, s)) return;
     uint prev = P(ph(owner) + PH_PREV_DETAILS);
     if (!list_contains(prev, detail_code(s, d))) list_push(prev, detail_code(s, d));
 }
@@ -1113,11 +1127,15 @@ void detail_activate(uint owner, uint s, uint d) {
     uint n = P(det + PD_ABILITY_COUNT);
     for (uint k = 0u; k < n; k++) {
         uint pa = P(det + PD_ABILITIES) + k * PA_WORDS;
-        if (P(pa + PA_PRESENT) != 0u) ability_activate(owner, det, pa, false);
+        if (P(pa + PA_PRESENT) != 0u) ability_activate(owner, s, det, pa, false);
     }
+    uint counters = P(ps(owner, s) + PS_COUNTERS);
+    Sset(counters + SC_EVENTS, S(counters + SC_EVENTS) + 1u);
     if (P(det + PD_IS_NOT_ACTIVATE_SKILL) != 0u) return;
     uint acts = P(ph(owner) + PH_ACTIVATE_DETAILS);
     if (!list_contains(acts, detail_code(s, d))) list_push(acts, detail_code(s, d));
+    Sset(counters + SC_SPANS, S(counters + SC_SPANS) + 1u);
+    if (skill_silent(owner, s)) return;
     uint used = P(ph(owner) + PH_USED_IDS);
     uint id = uint(skill_id(owner, s));
     if (!list_contains(used, id)) list_push(used, id);
@@ -1143,7 +1161,7 @@ bool detail_update_skill(uint owner, uint s, uint d, float dt) {
             uint pa = P(det + PD_ABILITIES) + k * PA_WORDS;
             if (P(pa + PA_PRESENT) == 0u) continue;
             int n = calc_additional_activate_count(owner, s, pa);
-            for (int j = 0; j < n; j++) ability_activate(owner, det, pa, true);
+            for (int j = 0; j < n; j++) ability_activate(owner, s, det, pa, true);
         }
         if (!infinite) {
             float add = 0.0;
@@ -1353,7 +1371,21 @@ void skill_update(uint owner, uint s, float dt, bool own_prev, bool reserved_any
     }
 }
 
+// Whether skill s can be reserved for random activation in this pass (pass 1 also takes normal skills).
+bool random_activate_eligible(uint owner, uint s, uint pass, uint acts, uint res) {
+    uint sp = ps(owner, s);
+    int rarity = Pi(sp + PS_RARITY), id = Pi(sp + PS_ID);
+    bool rare_ok = rarity == 2 || rarity == 6 || (pass == 1u && rarity == 1);
+    if (!rare_ok || P(sp + PS_TIME_MINUS_ONE) != 0u || !(Sf(skill_state(owner, s)) <= 0.0) || Pi(sp + PS_IS_GENERAL) != 1) return false;
+    for (uint k = 0u; k < list_count(acts); k++) {
+        if (skill_id(owner, list_get(acts, k) / 2u) == id) return false;
+    }
+    return !list_contains(res, uint(id));
+}
+
 // Re-draws the skills reserved for random activation (ability types 36 / 37): per modifier, up to n eligible skills.
+// An observed skill stays out of the draw, so that holding it moves no other pick. It takes a pick on its own generator
+// with the chance it would have in a pool that held it; a silent one takes nothing from the race.
 void update_random_activate_skill_id_list(uint owner) {
     uint res = P(ph(owner) + PH_RESERVED_IDS), acts = P(ph(owner) + PH_ACTIVATE_DETAILS);
     list_clear(res);
@@ -1364,27 +1396,35 @@ void update_random_activate_skill_id_list(uint owner) {
         // The candidates in the temporary list.
         int cn = 0;
         for (uint s = 0u; s < skill_count(owner); s++) {
-            uint sp = ps(owner, s);
-            int rarity = Pi(sp + PS_RARITY), id = Pi(sp + PS_ID);
-            bool rare_ok = rarity == 2 || rarity == 6 || (pass == 1u && rarity == 1);
-            if (!rare_ok || P(sp + PS_TIME_MINUS_ONE) != 0u || !(Sf(skill_state(owner, s)) <= 0.0) || Pi(sp + PS_IS_GENERAL) != 1) continue;
-            bool in_use = false;
-            for (uint k = 0u; k < list_count(acts); k++) {
-                if (skill_id(owner, list_get(acts, k) / 2u) == id) in_use = true;
-            }
-            if (in_use || list_contains(res, uint(id))) continue;
+            if (P(ps(owner, s) + PS_OWN_RNG) != NO_RNG_STREAM || !random_activate_eligible(owner, s, pass, acts, res)) continue;
             if (cn >= int(SCR_TMP_LEN)) {
                 gpu_fault(FAULT_SKILLS);
                 break;
             }
-            tmp_put(uint(cn++), uint(id));
+            tmp_put(uint(cn++), uint(skill_id(owner, s)));
         }
+        int pool = cn + 1;
         int drawn = n < cn ? n : cn;
         for (int c = 0; c < drawn; c++) {
             int k = net_random_next_range(0u, 0, cn);
             list_push(res, tmp_at(uint(k)));
             for (int j = k; j + 1 < cn; j++) tmp_put(uint(j), tmp_at(uint(j + 1)));
             cn--;
+        }
+        // The draws above leave the observed skills' eligibility as it was. The silent skills draw after the others
+        // (each on its own generator), so a pick that replaces the race's last never replaces a silent one's.
+        for (uint silent_turn = 0u; silent_turn < 2u; silent_turn++) {
+            for (uint s = 0u; s < skill_count(owner); s++) {
+                uint own = P(ps(owner, s) + PS_OWN_RNG);
+                if (own == NO_RNG_STREAM || skill_silent(owner, s) != (silent_turn == 1u)) continue;
+                if (!random_activate_eligible(owner, s, pass, acts, res)) continue;
+                rng_stream = own;
+                bool pick = net_random_next_range(0u, 0, pool) < (n < pool ? n : pool);
+                rng_stream = NO_RNG_STREAM;
+                if (!pick) continue;
+                if (silent_turn == 0u && drawn > 0) list_remove_at(res, list_count(res) - 1u);
+                list_push(res, uint(skill_id(owner, s)));
+            }
         }
     }
 }
@@ -1439,7 +1479,10 @@ void skills_update_group(uint owner, int priority, float dt) {
             probe_count++;
             continue;
 #endif
+            // An observed skill draws from its own generator while it updates.
+            rng_stream = P(ps(owner, s) + PS_OWN_RNG);
             skill_update(owner, s, dt, own_prev, reserved_any, phase, distance, r);
+            rng_stream = NO_RNG_STREAM;
             skill_refresh_sleep(owner, s);
         }
     }

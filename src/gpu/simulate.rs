@@ -8,7 +8,7 @@
 //!
 //! The races run in batches as large as memory allows ([`run::batch_lanes`]); the CPU builds batch b + 1 while the
 //! GPU runs batch b. Races the GPU does not run go to the CPU: pre-July-2026 data (its pacemaker update is not
-//! ported) and the analysis hooks `observed_skills`, `muted_skills` and `muted_mechanics`. So does any race the GPU
+//! ported) and the analysis hook `muted_mechanics`. So does any race the GPU
 //! flags (`gpu_fault`: a pool or list overflow, a skill state access out of range, a refinement that did not settle)
 //! or does not finish, so a flagged race never comes back wrong.
 //!
@@ -56,10 +56,52 @@ pub struct Report {
     pub steps: Duration,
 }
 
-/// Whether a race must run on the CPU: pre-July-2026 data, or an analysis hook the GPU does not have.
+/// Whether a race must run on the CPU: pre-July-2026 data, or the analysis hook the GPU does not have.
 pub fn needs_cpu(data: &GameData, x: &RaceInput) -> bool {
-    data.era.pre_2026_07_courses
-        || x.horses.iter().any(|h| !h.observed_skills.is_empty() || !h.muted_skills.is_empty() || h.muted_mechanics != 0)
+    data.era.pre_2026_07_courses || x.horses.iter().any(|h| h.muted_mechanics != 0)
+}
+
+/// A skill of a horse with its counts over a race: skill events (each detail activation) and effect spans (each
+/// activation of a detail that activates the skill).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkillCount {
+    pub skill_id: i32,
+    pub events: u32,
+    pub spans: u32,
+}
+
+/// What a horse did in a race beyond its results.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HorseOutcome {
+    /// Every skill of the horse, in its skill order.
+    pub skills: Vec<SkillCount>,
+    /// The total length of its rushed spans.
+    pub rushed_seconds: f32,
+    /// With `HorseInput::track_positioning`, [`crate::sim::Horse::positioning_bits`]: bit k set when the horse
+    /// entered phase k + 1 ahead of every other horse of its running style.
+    pub positioning_bits: u32,
+}
+
+/// A race's results and what each horse did beyond them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RaceOutcome {
+    pub results: Vec<HorseResult>,
+    pub horses: Vec<HorseOutcome>,
+}
+
+/// A race run to its end on the CPU, as [`GpuSim::outcomes`] gives it.
+pub fn cpu_outcome(x: &RaceInput, data: &GameData) -> RaceOutcome {
+    let mut r = start_race(x, data);
+    while !tick::step(&mut r) {}
+    tick::finish(&mut r);
+    let horses = (0..r.horses.len())
+        .map(|h| HorseOutcome {
+            skills: super::skills::skill_counts(&r, h),
+            rushed_seconds: pack::rushed_seconds(&r, h),
+            positioning_bits: r.horses[h].positioning_bits,
+        })
+        .collect();
+    RaceOutcome { results: r.recorder.results.clone(), horses }
 }
 
 /// The GPU, its kernels and the race parameters, ready to run races of one data set.
@@ -67,6 +109,8 @@ pub struct GpuSim<'g> {
     gpu: &'g Gpu,
     data: &'g GameData,
     runner: Runner<'g>,
+    /// The kernels built with live slots, for calls with a live skill (built on the first).
+    live_runner: std::sync::OnceLock<Runner<'g>>,
     params: Buffer<'g>,
     /// CPU threads that build races (default: all but one, which feeds the GPU) and run the CPU's races.
     pub threads: usize,
@@ -83,6 +127,7 @@ fn lobby_key(x: &RaceInput) -> u64 {
         (r.chara_id, r.speed, r.stamina, r.pow, r.guts, r.wiz, r.running_style, r.motivation, r.team_id, r.popularity).hash(&mut h);
         (r.proper_distance, r.proper_running_style, r.proper_ground, r.final_grade, r.fan_count, r.single_mode_win_count).hash(&mut h);
         r.wiz_alt.map(|w| (w.wiz, w.mechanics)).hash(&mut h);
+        (&r.observed_skills, &r.muted_skills, r.track_positioning).hash(&mut h);
         for s in &r.skills {
             (s.skill_id, s.level).hash(&mut h);
         }
@@ -110,12 +155,23 @@ const RESULT_PLANES: [layout::Field; 7] = [
     layout::H_DEFEAT,
 ];
 
-/// A horse's results that do not change after `tick::start`: the start delay, the Wit order and the entry style.
-#[derive(Clone, Copy, Default)]
+/// A horse's results that do not change after `tick::start`: the start delay, the Wit order and the entry style; and
+/// its skill ids, whose counters lead the lane's skill state in this order.
+/// How a call's races are batched: its kernels, lanes per batch, and the skill state each lane and the batch may hold.
+#[derive(Clone, Copy)]
+struct Plan<'a, 'g> {
+    runner: &'a Runner<'g>,
+    batch: usize,
+    skill_words: usize,
+    max_skill_bytes: u64,
+}
+
+#[derive(Clone, Default)]
 struct Fixed {
     start_delay_time: f32,
     wiz_order: i32,
     running_style: i32,
+    skill_ids: Vec<i32>,
 }
 
 impl<'g> GpuSim<'g> {
@@ -123,7 +179,7 @@ impl<'g> GpuSim<'g> {
         let runner = Runner::new(gpu)?;
         let params = gpu.upload(&pack::pack_params(&data.param).words)?;
         let threads = thread::available_parallelism().map_or(4, |n| n.get());
-        Ok(GpuSim { gpu, data, runner, params, threads, batch: None })
+        Ok(GpuSim { gpu, data, runner, live_runner: std::sync::OnceLock::new(), params, threads, batch: None })
     }
 
     /// Each race's results, in input order: what `sim::simulate(x, data).results` gives, bit for bit.
@@ -133,7 +189,19 @@ impl<'g> GpuSim<'g> {
 
     /// [`GpuSim::results`], and what ran where.
     pub fn results_with_report(&self, inputs: &[RaceInput]) -> Result<(Vec<Vec<HorseResult>>, Report)> {
-        let mut out: Vec<Vec<HorseResult>> = vec![Vec::new(); inputs.len()];
+        let (outcomes, report) = self.run(inputs, false)?;
+        Ok((outcomes.into_iter().map(|o| o.results).collect(), report))
+    }
+
+    /// Each race's results and what each horse did beyond them, in input order: what [`cpu_outcome`] gives, bit for
+    /// bit.
+    pub fn outcomes_with_report(&self, inputs: &[RaceInput]) -> Result<(Vec<RaceOutcome>, Report)> {
+        self.run(inputs, true)
+    }
+
+    /// The races, with the outcomes beyond the results only when `outcomes` is set.
+    fn run(&self, inputs: &[RaceInput], outcomes: bool) -> Result<(Vec<RaceOutcome>, Report)> {
+        let mut out: Vec<RaceOutcome> = vec![RaceOutcome::default(); inputs.len()];
         let mut report = Report::default();
         let (mut gpu_idx, cpu_idx): (Vec<usize>, Vec<usize>) = (0..inputs.len()).partition(|&k| !needs_cpu(self.data, &inputs[k]));
         report.gpu_races = gpu_idx.len();
@@ -168,10 +236,19 @@ impl<'g> GpuSim<'g> {
                 order.sort_by_key(|&n| (distance(gpu_idx[n]), first[&keys[n]], n));
                 gpu_idx = order.iter().map(|&n| gpu_idx[n]).collect();
             }
-            let mut batch = self.batch.unwrap_or_else(|| run::batch_lanes(self.gpu, skill_words)).min(gpu_idx.len()).max(1);
+            let observed = gpu_idx.iter().any(|&k| inputs[k].horses.iter().any(|h| !h.observed_skills.is_empty()));
+            // An observed skill that is not muted is not silent: a live skill (gpu::skills::live_skill) if it exists.
+            let live = gpu_idx.iter().any(|&k| inputs[k].horses.iter().any(|h| h.observed_skills.iter().any(|id| !h.muted_skills.contains(id))));
+            let runner = self.runner_for(live)?;
+            let max_skill_bytes = run::skill_state_bytes(self.gpu, observed);
+            // Room for lanes a little larger than the sampled ones, which the batch is sized with.
+            let skill_words = skill_words + skill_words / 8;
+            let mut batch =
+                self.batch.unwrap_or_else(|| run::batch_lanes(self.gpu, skill_words, max_skill_bytes)).min(gpu_idx.len()).max(1);
             let flagged = loop {
                 let mut r = Report::default();
-                match self.run_gpu(inputs, &gpu_idx, batch, skill_words, &mut out, &mut r) {
+                let plan = Plan { runner, batch, skill_words, max_skill_bytes };
+                match self.run_gpu(inputs, &gpu_idx, &plan, outcomes, &mut out, &mut r) {
                     Ok(f) => {
                         (report.batches, report.build, report.steps, report.batch) = (r.batches, r.build, r.steps, batch);
                         break f;
@@ -185,20 +262,48 @@ impl<'g> GpuSim<'g> {
             redo.extend(flagged);
         }
         // The CPU's share, on every thread.
-        let done: Vec<(usize, Vec<HorseResult>)> = par_map(&redo, self.threads, |&k| (k, sim::simulate(&inputs[k], self.data).results));
-        for (k, r) in done {
-            out[k] = r;
+        let done: Vec<(usize, RaceOutcome)> = par_map(&redo, self.threads, |&k| {
+            let outcome = if outcomes {
+                cpu_outcome(&inputs[k], self.data)
+            } else {
+                RaceOutcome { results: sim::simulate(&inputs[k], self.data).results, horses: Vec::new() }
+            };
+            (k, outcome)
+        });
+        for (k, o) in done {
+            out[k] = o;
         }
         Ok((out, report))
     }
 
-    /// The races `idx` on the GPU in batches of `batch`, into `out`; returns the flagged ones.
-    fn run_gpu(&self, inputs: &[RaceInput], idx: &[usize], batch: usize, skill_words: usize, out: &mut [Vec<HorseResult>], report: &mut Report) -> Result<Vec<usize>> {
+    /// The kernels for a call: with live slots if a race may have a live skill (`live`).
+    fn runner_for(&self, live: bool) -> Result<&Runner<'g>> {
+        if !live {
+            return Ok(&self.runner);
+        }
+        if let Some(r) = self.live_runner.get() {
+            return Ok(r);
+        }
+        let r = Runner::with_options(self.gpu, &[], true)?;
+        Ok(self.live_runner.get_or_init(|| r))
+    }
+
+    /// The races `idx` on the GPU in batches as `plan` sizes them, into `out`; returns the flagged ones.
+    fn run_gpu(
+        &self,
+        inputs: &[RaceInput],
+        idx: &[usize],
+        plan: &Plan<'_, 'g>,
+        outcomes: bool,
+        out: &mut [RaceOutcome],
+        report: &mut Report,
+    ) -> Result<Vec<usize>> {
+        let Plan { runner, batch, skill_words, max_skill_bytes } = *plan;
         let builders = self.threads.saturating_sub(1).max(1);
         let shared = Shared::default();
         let batches: Vec<&[usize]> = idx.chunks(batch).collect();
         report.batches = batches.len();
-        let mut staging = Staging::new(self.gpu, batch, skill_words + skill_words / 8)?;
+        let mut staging = Staging::new(self.gpu, batch, skill_words, max_skill_bytes)?;
         let mut flagged = Vec::new();
         let t = Instant::now();
         let mut next = Some(self.build(inputs, batches[0], &mut staging, &shared, builders)?);
@@ -207,7 +312,9 @@ impl<'g> GpuSim<'g> {
         let mut prev: Option<Lanes> = None;
         for b in 0..batches.len() {
             let (staged, fixed) = next.take().unwrap();
-            let dev = self.runner.upload_staged(&staging, &staged, prev.take())?;
+            // The leading skill state words that hold the lanes' counters.
+            let counter_words = if outcomes { fixed.iter().map(|f| 2 * f.iter().map(|h| h.skill_ids.len()).sum::<usize>()).max().unwrap_or(0) } else { 0 };
+            let dev = runner.upload_staged(&staging, &staged, prev.take())?;
             drop(staged);
             let (st, sk) = staging.words_mut();
             let (result, built) = thread::scope(|sc| {
@@ -221,7 +328,7 @@ impl<'g> GpuSim<'g> {
                     })
                 });
                 let t = Instant::now();
-                let r = self.run_batch(&dev);
+                let r = self.run_batch(runner, &dev, counter_words);
                 report.steps += t.elapsed();
                 let built = pending.map(|h| h.join().expect("a builder panicked"));
                 (r, built)
@@ -242,9 +349,9 @@ impl<'g> GpuSim<'g> {
                     continue;
                 }
                 let at = |p: usize, h: usize| planes.result[p][h * lanes + l];
-                out[k] = (0..inputs[k].horses.len())
+                out[k].results = (0..inputs[k].horses.len())
                     .map(|h| {
-                        let f = fixed[l][h];
+                        let f = &fixed[l][h];
                         HorseResult {
                             finish_order: at(0, h) as i32,
                             finish_time_raw: f32::from_bits(at(1, h)),
@@ -259,6 +366,30 @@ impl<'g> GpuSim<'g> {
                         }
                     })
                     .collect();
+                if outcomes {
+                    let mut word = 0;
+                    out[k].horses = fixed[l]
+                        .iter()
+                        .enumerate()
+                        .map(|(h, f)| {
+                            let skills = f
+                                .skill_ids
+                                .iter()
+                                .map(|&skill_id| {
+                                    let count = |w: usize| planes.counters[w * lanes + l];
+                                    let c = SkillCount { skill_id, events: count(word), spans: count(word + 1) };
+                                    word += 2;
+                                    c
+                                })
+                                .collect();
+                            HorseOutcome {
+                                skills,
+                                rushed_seconds: f32::from_bits(planes.rushed_seconds[h * lanes + l]),
+                                positioning_bits: planes.positioning_bits[h * lanes + l],
+                            }
+                        })
+                        .collect();
+                }
             }
             prev = Some(dev);
         }
@@ -271,18 +402,20 @@ impl<'g> GpuSim<'g> {
             let (st, sk) = staging.words_mut();
             match build_into(self.data, inputs, idx, st, sk, shared, threads) {
                 Ok(x) => return Ok(x),
-                Err(need) => *staging = Staging::new(self.gpu, staging.lanes.max(idx.len()), need + need / 4)?,
+                Err(need) => {
+                    *staging = Staging::new(self.gpu, staging.lanes.max(idx.len()), need + need / 4, staging.max_skill_bytes)?
+                }
             }
         }
     }
 
     /// Steps the batch until every race has ended (or [`MAX_STEPS`]: a race still running then goes to the CPU);
-    /// its result planes, fault flags and whether each race ended.
-    fn run_batch(&self, dev: &Lanes) -> Result<Planes> {
+    /// its result planes, fault flags and whether each race ended, and with `counter_words` the analysis outputs.
+    fn run_batch(&self, runner: &Runner<'g>, dev: &Lanes, counter_words: usize) -> Result<Planes> {
         let mut pace = Duration::ZERO;
         let mut steps = 0u32;
         while steps < MAX_STEPS {
-            self.runner.steps_paced(dev, &self.params, 200, Duration::from_millis(250), &mut pace)?;
+            runner.steps_paced(dev, &self.params, 200, Duration::from_millis(250), &mut pace)?;
             steps += 200;
             if dev.count_done(self.gpu)? == dev.lanes {
                 break;
@@ -295,7 +428,13 @@ impl<'g> GpuSim<'g> {
         }
         let fault = dev.read_planes(self.gpu, layout::R_GPU_FAULT.race(), 1)?;
         let done = dev.read_planes(self.gpu, layout::R_RACE_DONE.race(), 1)?;
-        Ok(Planes { result, fault, done })
+        let (mut rushed_seconds, mut positioning_bits, mut counters) = (Vec::new(), Vec::new(), Vec::new());
+        if counter_words > 0 {
+            rushed_seconds = dev.read_planes(self.gpu, layout::H_RUSHED_SECONDS.horse(0), m)?;
+            positioning_bits = dev.read_planes(self.gpu, layout::H_POSITIONING_BITS.horse(0), m)?;
+            counters = self.gpu.read_at(&dev.skill_state, 0, counter_words * dev.lanes)?;
+        }
+        Ok(Planes { result, fault, done, rushed_seconds, positioning_bits, counters })
     }
 }
 
@@ -304,6 +443,11 @@ struct Planes {
     result: Vec<Vec<u32>>,
     fault: Vec<u32>,
     done: Vec<u32>,
+    /// With outcomes: the horse planes of the rushed seconds and positioning bits, and the leading skill state words
+    /// (word `w * lanes + lane`).
+    rushed_seconds: Vec<u32>,
+    positioning_bits: Vec<u32>,
+    counters: Vec<u32>,
 }
 
 /// `gpu_fault` of a lane whose race could not be packed (no kernel sets this bit).
@@ -364,6 +508,7 @@ fn build_into(
                                     start_delay_time: h.delay_time_saved,
                                     wiz_order: h.wiz_order,
                                     running_style: h.horse_data.running_style as i32,
+                                    skill_ids: h.skill_manager.skills.iter().map(|s| s.id).collect(),
                                 });
                                 Some(f.collect::<Vec<_>>())
                             })

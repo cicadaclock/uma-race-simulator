@@ -810,7 +810,8 @@ fn run(args: &Args) -> Result<bool, String> {
     let mut skipped: Vec<(String, String)> = Vec::new();
     for (si, p) in stages.into_iter().enumerate() {
         // State, params, the course buffer (which only UpdateHorses reads), the skill program and the skill state.
-        let kernel = gpu.kernel(p.spirv, 5, 8)?;
+        // With live slots: the samples may hold live skills (synth::lobby_varied's observed skills that are not silent).
+        let kernel = gpu.kernels_specialized(&[(p.spirv, 5, 8)], &[], true)?.pop().unwrap();
         let t0 = Instant::now();
         let mut tally = Tally { explain: args.explain, ..Tally::default() };
         let mut batch = Batch { before: Vec::new(), after: Vec::new(), origin: Vec::new(), course: Vec::new(), skills: Vec::new() };

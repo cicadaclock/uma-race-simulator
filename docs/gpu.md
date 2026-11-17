@@ -7,8 +7,9 @@ sim stays the reference: every kernel is checked against it, and a race the GPU 
 the self-test, the stage checks, the lockstep race check and the entry point's check all pass, and 131072 seeds of a
 lobby give the CPU's results at 4740 races/s of stepping, 3660 end to end, against 680 on the CPU's 12 threads.
 
-Not ported, by decision (see "Decisions"): items, the pre-July-2026 pacemaker, and the analysis hooks
-`observed_skills`, `muted_skills` and `muted_mechanics`. `GpuSim` runs such races on the CPU.
+Not ported, by decision (see "Decisions"): items, the pre-July-2026 pacemaker, and the analysis hook
+`muted_mechanics`. `GpuSim` runs such races on the CPU. The analysis hooks `observed_skills`, `muted_skills` and
+`track_positioning` are ported (see "Analysis outputs").
 
 ## Using it from the app
 
@@ -23,16 +24,20 @@ let results = sim.results(&inputs)?;                    // per race, per runner:
 time building and stepping).
 
 - **Give it many seeds of few lobbies.** The lanes of a subgroup (32 or 64) share each pass of the skill kernels only
-  if they have the same skills. `GpuSim` groups the races by lobby (everything but the seed) whatever order they come
-  in, and puts lobbies of similar course length in the same batch, since a batch runs until its longest race ends. A
-  call with a different lobby in every race still gives the right results, with the skill stages many times slower.
+  if they have the same skill program. `GpuSim` groups the races by lobby (everything but the seed) whatever order they
+  come in, and puts lobbies of similar course length in the same batch, since a batch runs until its longest race
+  ends. A call with a different lobby in every race still gives the right results, with the skill stages many times
+  slower. Races that differ only in one observed skill that is not silent (a skill trial's added skill) share a
+  program all the same: that skill is kept in the lane's state (see "The live skill").
 - **Use the arena allocator.** Building the races (`race::init`, `tick::start`, packing) is the CPU's share, and it
   is five times faster when the program's global allocator is `arena::ArenaAllocator`
   (`#[global_allocator] static A: ArenaAllocator = ArenaAllocator;`, as in `gpu_bench` and `gpu_results`): each race
   is then built in one region and released at once. Without it the results are the same.
 - **Batches** are as large as fit (`run::batch_lanes`: 60 % of the device memory this process can still have, from
   `VK_EXT_memory_budget`, and half the host memory, 4096 to 65536 lanes, and no more than fit a buffer a kernel
-  can address, 4 GB at most: `run::max_lanes`; `GpuSim::batch` sets one). A batch that
+  can address, 4 GB at most, and 2 GB of skill state when a race has observed skills (`run::MAX_SKILL_STATE_BYTES`:
+  larger such batches came back wrong on the RX 7900 XT, cause unknown): `run::max_lanes`; `GpuSim::batch` sets
+  one). A call with a live skill runs on kernels built for it (`UMA_LIVE_SLOTS`, see "The live skill"). A batch that
   runs out of memory all the same is halved and run again. The CPU builds batch b + 1 (all threads but one) while
   the GPU runs batch b.
 - **A race never comes back wrong.** These run on the CPU: races the GPU does not have (`gpu::needs_cpu`), races a
@@ -42,6 +47,38 @@ time building and stepping).
   wait for it.
 - A `Gpu` can be shared by threads (its queue and pools are locked), but two `GpuSim` calls at once share the
   device's memory, so they should set `batch` themselves.
+
+## Analysis outputs
+
+`GpuSim::outcomes_with_report` gives each race's results and, per horse, what a skill analysis scores
+(`RaceOutcome`): every skill with its skill events and effect spans (each activation of a detail, and of a detail
+that activates the skill), the total length of its rushed spans, and with `HorseInput::track_positioning` a bit per
+phase it entered ahead of every other horse of its running style (`sim::positioning`, which the CPU keeps too).
+`simulate::cpu_outcome` is the same from a CPU race, and `gpu_results --outcomes` compares the two on every race.
+
+- *Counters.* Each skill has two state words (`SC`), and a lane's counters lead its skill state in horse and skill
+  order, so one read of the leading words of the skill buffer finds them in every lane.
+- *Observed skills* draw from their own generator, packed in the skill state (`PS_OWN_RNG`): the skill kernels keep
+  `rng_stream` on it while the skill updates (`skill::on_skill_stream`), and the random reservation gives each one a
+  coin of its own. A *silent* skill (observed and muted) is absent to the rest of the race: it adds no
+  previous-frame detail, no used id or activation count, no holder to `same_skill_horse_count`, and takes no pick
+  from the race. A *muted* skill stops before its effects, except types 36 / 37. An observed skill that wins its coin
+  takes the place of the race's last pick, so the silent skills toss theirs after the others: otherwise the pick
+  replaced could be a silent skill's, and the race's own pick would stay (one skill race in 300 when a horse held
+  both, `skill::update_random_activate_skill_id_list`).
+- *Positioning and rushed spans* are horse fields: the test before the step in begin_step, the entered phases and
+  the rushed spans (`record::record_spans`) in end_step.
+
+What the checks reach: `synth::lobby_varied` gives about half its lobbies the hooks (a horse watching 10 to 60 extra
+skills, observed skills that are not silent, a muted skill, tracked positioning), so every check covers them.
+
+The skill races of a skill survey differ only in the skill under test, which is each lane's live skill, so the races
+of one variation (seed, gates and conditions) share a program. On the RX 7900 XT the 187832 skill races of a survey
+(Taiki Shuttle, the 16 dirt courses of the team trial pool) take 42.4 s, every one identical to the CPU's, where
+they took 262 s with a program per race (164 s of it laying out and uploading 187832 programs of 72 KB). The CPU,
+which resumes skill races from stops of a shared race, takes 76 to 92 s for the whole survey. Its watching races
+(190 skills watched on one horse, 1600 races) take 3.6 s there and 49 s on the GPU: too few lanes, each with a
+large skill state.
 
 ## Design
 
@@ -142,6 +179,17 @@ CPU and is packed.
 - *Once per program.* The two skill kernels run once per distinct skill program among the lanes of a subgroup (a
   loop on `subgroupBroadcastFirst`). With one lobby in the subgroup that is once, and every read of the program and
   every branch on it is the same in every lane. This is why `GpuSim` groups races by lobby.
+- *The live skill.* A horse's last observed skill that is not silent (`skills::live_skill`) has its records (skill,
+  details, terms, abilities, tables) and its state in a slot of `LIVE_SLOT_WORDS` words after the rest of the skill
+  state, at program offsets tagged with `LIVE_TAG`: `P` reads a tagged offset from the lane's state, and `ps` gives the
+  slot's record for that skill (`PH_LIVE_SKILL`, `PH_LIVE_PS`). The rest of the program, and every state offset in
+  it, is then the same whichever skill is live, so the races of a skill trial share one program; the observation
+  word is in the state too, so that the tier a trial mutes leaves the program as it is. Reads of the live skill's
+  records are per lane, and lanes with different live skills diverge in its update, as they must. A skill larger than
+  its slot is packed into the program like the others (the general skills of a survey use 181 to 370 words). The
+  live paths are compiled only into the kernels of calls with a live skill (specialization constant
+  `UMA_LIVE_SLOTS`): a program read that can return a lane's word makes every program read vary by lane to the
+  compiler, and skills_second took 40 % longer on races without live skills.
 - *Out-of-range accesses* to the skill buffers are not stored at once: they set a flag, and each kernel ends by
   raising `FAULT_SKILLS` if it is set.
 
@@ -342,8 +390,8 @@ packing on one thread, against 10 ms for the whole race, so about 20 times all t
 - Vulkan GLSL compute, through `ash`, with the SPIR-V patched at load time.
 - Items are not simulated: they only change the gates, the field and the mood, which the race data already holds.
 - The pre-July-2026 pacemaker rules are not ported; such races run on the CPU.
-- Observed and muted skills (and muted mechanics) are not ported. They let fewer samples do for some analyses, and
-  large batches are fast enough now to do without; such races run on the CPU.
+- Muted mechanics are not ported; such races run on the CPU. Observed and muted skills are (see "Analysis
+  outputs").
 
 ## Next
 

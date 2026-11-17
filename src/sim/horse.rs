@@ -144,6 +144,12 @@ pub struct Horse {
     pub order_change_counter_up: OrderChangeCounter,
     pub order_change_counter_down: OrderChangeCounter,
     pub is_finished: bool,
+    /// With `HorseInput::track_positioning`: the phases entered since the start, and a bit per entered phase (bit k:
+    /// phase k + 1) set when the horse was ahead of every other horse of its running style before the step that
+    /// entered it. `positioning_ahead` is that test at the start of the current step.
+    pub positioning_entered: i32,
+    pub positioning_bits: u32,
+    pub positioning_ahead: bool,
     pub skill_manager: SkillManager,
     pub is_skill_initialized: bool,
     pub skill_modifier_receiver: SkillModifierReceiver,

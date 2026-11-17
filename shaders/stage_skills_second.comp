@@ -7,6 +7,7 @@
 #define STATE_BINDING 0
 #define PARAMS_BINDING 1
 #define NET_RANDOM_IN_STATE
+#define NET_RANDOM_SKILL_STREAMS
 // The introsort in scratch planes, after the skills' target and temporary lists (skills.glsl).
 #define SORT_SCRATCH (MAX_HORSES + 64u)
 #include "exact.glsl"

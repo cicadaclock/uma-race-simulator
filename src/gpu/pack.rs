@@ -82,6 +82,12 @@ pub fn fits(race: &Race) -> bool {
 }
 
 /// The lane state of `race`.
+/// The total length of horse `h`'s closed rushed spans, added in their order.
+pub fn rushed_seconds(race: &Race, h: usize) -> f32 {
+    let spans = race.recorder.spans.iter().filter(|p| p.horse == h && p.kind == crate::api::span_kind::RUSHED);
+    spans.fold(0.0, |sum, p| sum + (p.end - p.start))
+}
+
 pub fn pack(race: &Race) -> LaneState {
     let n = race.horses.len();
     let mut s = LaneState::new(n);
@@ -169,6 +175,14 @@ pub fn pack(race: &Race) -> LaneState {
     s.bool(R_RACE_DONE.race(), false);
     for (h, x) in race.horses.iter().enumerate() {
         s.f32(H_DISTANCE.horse(h), x.distance);
+        s.bool(H_TRACK_POSITIONING.horse(h), race.input.horses[h].track_positioning);
+        s.bool(H_POSITIONING_AHEAD.horse(h), x.positioning_ahead);
+        s.i32(H_POSITIONING_ENTERED.horse(h), x.positioning_entered);
+        s.u32(H_POSITIONING_BITS.horse(h), x.positioning_bits);
+        let rushed = race.recorder.open_spans.get(h).and_then(|o| o[crate::api::span_kind::RUSHED as usize]);
+        s.bool(H_RUSHED_OPEN.horse(h), rushed.is_some());
+        s.f32(H_RUSHED_START.horse(h), rushed.unwrap_or(0.0));
+        s.f32(H_RUSHED_SECONDS.horse(h), rushed_seconds(race, h));
         s.i32(H_CUR_ORDER.horse(h), x.cur_order);
         s.i32(H_PREV_ORDER.horse(h), x.prev_order);
         s.bool(H_IS_FINISHED.horse(h), x.is_finished);

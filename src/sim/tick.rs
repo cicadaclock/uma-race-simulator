@@ -7,6 +7,7 @@
 
 use crate::sim::defs::{Phase, SkillModifierParam};
 use crate::sim::field::{self, update_overlap};
+use crate::sim::positioning;
 use crate::sim::race::{self, DT, Race};
 use crate::sim::record::{self, Recorder};
 use crate::sim::util::approximately;
@@ -48,10 +49,12 @@ pub fn step(race: &mut Race) -> bool {
 pub fn begin_step(race: &mut Race) {
     race.accumulate_time_since_start += DT;
     race.recorder.cur_time += DT;
+    positioning::before_step(race);
 }
 
 /// The part of [`step`] after the frame; returns `is_end`.
 pub fn end_step(race: &mut Race, is_end: bool) -> bool {
+    positioning::after_step(race);
     if !is_end {
         race::update_distance_diff_max(race);
     }

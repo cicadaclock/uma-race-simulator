@@ -82,6 +82,9 @@ pub struct HorseInput {
     /// runs bit for bit as without it, while its own triggers and activations still run. A skill that is not silent
     /// activates as it does when silent, up to its first effect. Empty = normal behaviour.
     pub observed_skills: Vec<i32>,
+    /// Not game data (analysis hook): whether this horse is ahead of every other horse of its running style as it
+    /// enters each phase, for the team trial positioning score (`Horse::positioning_bits`). False = not tracked.
+    pub track_positioning: bool,
 }
 
 impl HorseInput {

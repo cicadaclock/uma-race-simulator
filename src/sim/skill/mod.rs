@@ -864,16 +864,23 @@ pub fn update_random_activate_skill_id_list(race: &mut Race, i: usize) {
             race.horses[i].skill_manager.reserved_skill_ids.push(cand.remove(k));
         }
         // An observed skill stays out of the draw so that holding it moves no other pick. It takes a pick on its own
-        // generator with the chance that it would have in a pool that held it; a silent one takes nothing from the race.
-        for k in observed {
-            let sm = &mut race.horses[i].skill_manager;
-            let (id, silent) = (sm.skills[k].id, sm.is_silent(k));
-            let own = sm.observed.as_mut().and_then(|o| o.own_rngs[k].as_mut()).expect("an observed skill holds a generator");
-            if own.random.next_range(0, pool) < n.min(pool) {
-                if !silent && drawn > 0 {
-                    sm.reserved_skill_ids.pop();
+        // generator with the chance that it would have in a pool that held it, in place of the race's last pick; a
+        // silent one takes nothing from the race. Each draws on its own generator, so the silent ones draw after the
+        // others, and a pick that replaces the race's last never replaces a silent one's.
+        for silent_turn in [false, true] {
+            for &k in &observed {
+                let sm = &mut race.horses[i].skill_manager;
+                let (id, silent) = (sm.skills[k].id, sm.is_silent(k));
+                if silent != silent_turn {
+                    continue;
                 }
-                sm.reserved_skill_ids.push(id);
+                let own = sm.observed.as_mut().and_then(|o| o.own_rngs[k].as_mut()).expect("an observed skill holds a generator");
+                if own.random.next_range(0, pool) < n.min(pool) {
+                    if !silent && drawn > 0 {
+                        sm.reserved_skill_ids.pop();
+                    }
+                    sm.reserved_skill_ids.push(id);
+                }
             }
         }
     }

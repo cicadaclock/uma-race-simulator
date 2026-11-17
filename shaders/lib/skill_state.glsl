@@ -25,7 +25,20 @@ uint sk_state_words;  // this race's state size
 // a gpu_fault (FAULT_SKILLS) at its end: no store in the accessors, so the compiler may issue their reads together.
 bool skills_out_of_range = false;
 
+uint S(uint w) {
+    bool bad = w >= sk_state_words;
+    skills_out_of_range = skills_out_of_range || bad;
+    return bad ? 0u : sks[(bad ? 0u : w) * st_lanes + st_lane];
+}
+// gpu::skills::LIVE_TAG, NO_LIVE_SKILL, PR_FLAG_LIVE
+const uint LIVE_TAG = 0x80000000u, NO_LIVE_SKILL = 0xffffffffu, PR_FLAG_LIVE = 2u;
+// Kernels for lanes that may hold a live skill (gpu::run::Runner::with_options). Without it the live paths fold away:
+// a program read that can return a lane's word makes every program read vary by lane to the compiler, and the skill
+// kernels lose their uniform branches (40 % on skills_second).
+layout(constant_id = 2) const bool UMA_LIVE_SLOTS = false;
+// A program word; at a LIVE_TAG offset, a word of the lane's state, where a live skill's records are.
 uint P(uint w) {
+    if (UMA_LIVE_SLOTS && (w & LIVE_TAG) != 0u) return S(w & ~LIVE_TAG);
     uint i = sk_base + w;
     bool bad = i >= uint(skp.length());
     skills_out_of_range = skills_out_of_range || bad;
@@ -33,11 +46,6 @@ uint P(uint w) {
 }
 int Pi(uint w) { return int(P(w)); }
 float Pf(uint w) { return uintBitsToFloat(P(w)); }
-uint S(uint w) {
-    bool bad = w >= sk_state_words;
-    skills_out_of_range = skills_out_of_range || bad;
-    return bad ? 0u : sks[(bad ? 0u : w) * st_lanes + st_lane];
-}
 int Si(uint w) { return int(S(w)); }
 float Sf(uint w) { return uintBitsToFloat(S(w)); }
 bool Sb(uint w) { return S(w) != 0u; }
@@ -54,7 +62,6 @@ void skills_begin_at(uint base) {
     sk_base = base;
     sk_state_words = 0xffffffffu;
     sk_state_words = P(PR_STATE_WORDS);
-    if ((P(PR_FLAGS) & 1u) != 0u) gpu_fault(FAULT_SKILLS);
 }
 
 void skills_begin() { skills_begin_at(r_skill_base()); }
@@ -63,7 +70,11 @@ void skills_begin() { skills_begin_at(r_skill_base()); }
 
 uint ph(uint h) { return P(PR_HORSES) + h * PH_WORDS; }
 uint skill_count(uint h) { return P(ph(h) + PH_SKILL_COUNT); }
-uint ps(uint h, uint s) { return P(ph(h) + PH_SKILLS) + s * PS_WORDS; }
+uint ps(uint h, uint s) {
+    uint at = ph(h);
+    if (UMA_LIVE_SLOTS && s == P(at + PH_LIVE_SKILL)) return P(at + PH_LIVE_PS);
+    return P(at + PH_SKILLS) + s * PS_WORDS;
+}
 int skill_id(uint h, uint s) { return Pi(ps(h, s) + PS_ID); }
 uint pd(uint h, uint s, uint d) { return P(ps(h, s) + PS_DETAIL0 + d); }
 uint ad(uint h, uint s, uint d) { return P(pd(h, s, d) + PD_STATE); }

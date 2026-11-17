@@ -18,6 +18,30 @@ use crate::sim::skill::{SkillDetailRef, tag_ids, value};
 
 pub use crate::sim::skill::ability::ModifierHandle;
 
+/// `PS_OBSERVATION` bits.
+pub const OBS_OBSERVED: u32 = 1;
+pub const OBS_SILENT: u32 = 2;
+pub const OBS_MUTED: u32 = 4;
+
+/// `PS_OWN_RNG` of a skill without a generator of its own.
+pub const NO_OWN_RNG: u32 = u32::MAX;
+
+/// Set on a program offset that is a word of the lane's skill state instead (`skill_state.glsl` P): where a live
+/// skill's records are kept.
+pub const LIVE_TAG: u32 = 1 << 31;
+
+/// `PH_LIVE_SKILL` of a horse without a live skill.
+pub const NO_LIVE_SKILL: u32 = u32::MAX;
+
+/// `PR_FLAGS` bit of a race with a live skill: its skills' `PS_OBSERVATION` are state offsets. Its lanes need kernels
+/// built with live slots ([`crate::gpu::run::Runner::with_options`]).
+pub const PR_FLAG_LIVE: u32 = 2;
+
+/// State words of a live skill's slot: its records and state. Every lane with a live skill on the same horse then has
+/// the same skill state size, so the races of a skill trial share one program. The general skills of a team trial
+/// survey use 181 to 370.
+pub const LIVE_SLOT_WORDS: usize = 512;
+
 /// A race's skill program and skill state, and a name for each state word (empty from
 /// [`pack_skills_unlabeled`]).
 pub struct SkillPack {
@@ -30,13 +54,33 @@ struct B {
     p: Vec<u32>,
     s: Vec<u32>,
     labels: Option<Vec<String>>,
+    /// Program records go in the state, at offsets tagged with LIVE_TAG (a live skill's).
+    live: bool,
+    /// The race has a live skill (PR_FLAG_LIVE): observation words go in the state.
+    live_layout: bool,
 }
 
 impl B {
     fn prog(&mut self, n: u32) -> u32 {
+        if self.live {
+            let at = self.s.len() as u32;
+            self.s.resize(self.s.len() + n as usize, 0);
+            if let Some(l) = &mut self.labels {
+                l.extend((0..n).map(|k| format!("live record word {k}")));
+            }
+            return at | LIVE_TAG;
+        }
         let at = self.p.len() as u32;
         self.p.resize(self.p.len() + n as usize, 0);
         at
+    }
+    /// Writes program word `at` (in the state if it is tagged).
+    fn pw(&mut self, at: u32, v: u32) {
+        if at & LIVE_TAG != 0 {
+            self.s[(at & !LIVE_TAG) as usize] = v;
+        } else {
+            self.p[at as usize] = v;
+        }
     }
     /// A label, formatted only when labels are kept.
     fn lab(&self, a: std::fmt::Arguments) -> String {
@@ -74,8 +118,8 @@ impl B {
     fn table(&mut self, pairs: &[(f32, f32)]) -> (u32, u32) {
         let at = self.prog(2 * pairs.len() as u32);
         for (k, &(t, v)) in pairs.iter().enumerate() {
-            self.p[at as usize + 2 * k] = t.to_bits();
-            self.p[at as usize + 2 * k + 1] = v.to_bits();
+            self.pw(at + 2 * k as u32, t.to_bits());
+            self.pw(at + 2 * k as u32 + 1, v.to_bits());
         }
         (at, pairs.len() as u32)
     }
@@ -237,7 +281,7 @@ fn kind_words(race: &Race, b: &mut B, kind: &K) -> (u32, [u32; 3], Vec<u32>) {
         K::ActivateSkillTagGroup(tags) => {
             let at = b.prog(tags.len() as u32);
             for (k, &t) in tags.iter().enumerate() {
-                b.p[at as usize + k] = t as u32;
+                b.pw(at + k as u32, t as u32);
             }
             (K_ACTIVATE_SKILL_TAG_GROUP, [at, tags.len() as u32, 0], vec![])
         }
@@ -286,16 +330,16 @@ fn pack_collection(race: &Race, owner: usize, b: &mut B, arena: &[SkillTrigger],
         for (j, &w) in kind_state.iter().enumerate() {
             b.s[st as usize + 1 + j] = w;
         }
-        let r = (first + k * PT_WORDS) as usize;
-        b.p[r + PT_KIND as usize] = code;
-        b.p[r + PT_OP as usize] = t.op as u32;
-        b.p[r + PT_RH as usize] = t.value_rh as u32;
-        b.p[r + PT_GROUP as usize] = t.group as u32;
-        b.p[r + PT_STATE as usize] = st;
-        b.p[r + PT_P0 as usize] = p[0];
-        b.p[r + PT_P1 as usize] = p[1];
-        b.p[r + PT_P2 as usize] = p[2];
-        b.p[r + PT_FIXED as usize] = fixed_truth(race, owner, t).map_or(0, |v| if v { 1 } else { 2 });
+        let r = first + k * PT_WORDS;
+        b.pw(r + PT_KIND, code);
+        b.pw(r + PT_OP, t.op as u32);
+        b.pw(r + PT_RH, t.value_rh as u32);
+        b.pw(r + PT_GROUP, t.group as u32);
+        b.pw(r + PT_STATE, st);
+        b.pw(r + PT_P0, p[0]);
+        b.pw(r + PT_P1, p[1]);
+        b.pw(r + PT_P2, p[2]);
+        b.pw(r + PT_FIXED, fixed_truth(race, owner, t).map_or(0, |v| if v { 1 } else { 2 }));
     }
     (first, len, 1 | (any_empty_group as u32) << 1 | (has_lot_other as u32) << 2)
 }
@@ -311,16 +355,31 @@ pub fn pack_skills_unlabeled(race: &Race) -> SkillPack {
 }
 
 fn build(race: &Race, labels: bool) -> SkillPack {
-    let mut b = B { p: Vec::new(), s: Vec::new(), labels: labels.then(Vec::new) };
+    let live_layout = (0..race.horses.len()).any(|i| live_skill(race, i).is_some());
+    let mut b = B { p: Vec::new(), s: Vec::new(), labels: labels.then(Vec::new), live: false, live_layout };
     let n = race.horses.len();
     let sp = &race.data.param.Skill;
     b.prog(PR_WORDS);
     let (grade, race_id, dirt) = race_master(race);
     let cs = &race.info.race_course_set;
-    let unsupported = race.input.horses.iter().any(|h| !h.observed_skills.is_empty() || !h.muted_skills.is_empty());
+    let hooked = race.input.horses.iter().any(|h| !h.observed_skills.is_empty() || !h.muted_skills.is_empty());
+    // Every skill's counters first, so that one read of the leading words of the state finds them in every lane.
+    let mut counters = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut at = Vec::with_capacity(race.horses[i].skill_manager.skills.len());
+        for count in skill_counts(race, i) {
+            let label = b.lab(format_args!("h{i} ({}) counters", count.skill_id));
+            let c = b.state(&label, &["events", "spans"]);
+            b.s[(c + SC_EVENTS) as usize] = count.events;
+            b.s[(c + SC_SPANS) as usize] = count.spans;
+            at.push(c);
+        }
+        counters.push(at);
+    }
     for (k, v) in [
         (PR_HORSE_COUNT, n as u32),
-        (PR_FLAGS, unsupported as u32),
+        (PR_FLAGS, hooked as u32 | if live_layout { PR_FLAG_LIVE } else { 0 }),
+        (PR_COUNTER_WORDS, b.s.len() as u32),
         (PR_CORNER_COUNT, race.course.corners.len() as u32),
         (PR_GRADE, grade as u32),
         (PR_RACE_ID, race_id as u32),
@@ -347,11 +406,10 @@ fn build(race: &Race, labels: bool) -> SkillPack {
     b.p[PR_HEAL_LIST as usize] = heal;
     let horses = b.prog(n as u32 * PH_WORDS);
     b.p[PR_HORSES as usize] = horses;
-    let tag_group1 = &sp.AbilityValueUsageTagGroup1Array;
+    let mut deferred = Vec::new();
     for i in 0..n {
         let h = &race.horses[i];
         let sm = &h.skill_manager;
-        assert!(sm.observed.is_none() || unsupported);
         let ph = (horses + i as u32 * PH_WORDS) as usize;
         let ns = sm.skills.len();
         let hl = b.lab(format_args!("h{i}"));
@@ -427,190 +485,285 @@ fn build(race: &Race, labels: bool) -> SkillPack {
             }
             b.p[ph + sleep_field as usize] = block;
         }
-        for (s, base) in sm.skills.iter().enumerate() {
-            let ps = (skills + s as u32 * PS_WORDS) as usize;
-            let m = &base.skill_master;
-            let sl = b.lab(format_args!("{hl} s{s} ({})", base.id));
-            let st = b.state(&sl, &["cool_down_time", "is_activate_enable"]);
-            b.s[st as usize] = f(base.cool_down_time);
-            b.s[st as usize + 1] = base.is_activate_enable as u32;
-            let tags = tag_ids(m);
-            let tags_at = b.prog(tags.len() as u32);
-            for (k, &t) in tags.iter().enumerate() {
-                b.p[tags_at as usize + k] = t as u32;
+        let live = live_skill(race, i);
+        b.p[ph + PH_LIVE_SKILL as usize] = NO_LIVE_SKILL;
+        for s in (0..ns).filter(|&s| Some(s) != live) {
+            pack_skill(race, &mut b, i, s, skills + s as u32 * PS_WORDS, sleep_at[s], counters[i][s]);
+        }
+        if let Some(s) = live {
+            deferred.push((i, s, ph, skills + s as u32 * PS_WORDS, sleep_at[s], counters[i][s]));
+        }
+    }
+    // The live skills' records and state, each in a slot of LIVE_SLOT_WORDS after everything else, so that the
+    // program and the state offsets it holds are the same whichever skill is live. A skill too large for its slot is
+    // packed into the program like the others.
+    for (i, s, ph, shared_ps, sleep, counter) in deferred {
+        let (state_len, label_len) = (b.s.len(), b.labels.as_ref().map_or(0, Vec::len));
+        b.live = true;
+        let record = b.prog(PS_WORDS);
+        pack_skill(race, &mut b, i, s, record, sleep, counter);
+        b.live = false;
+        if b.s.len() - state_len <= LIVE_SLOT_WORDS {
+            b.s.resize(state_len + LIVE_SLOT_WORDS, 0);
+            if let Some(l) = &mut b.labels {
+                l.resize(state_len + LIVE_SLOT_WORDS, format!("h{i} live slot padding"));
             }
-            let specific = !tag_group1.is_empty() && tags.iter().any(|t| tag_group1.contains(t));
-            let mut det_at = [0u32; 2];
-            for (d, det) in base.details.iter().enumerate() {
-                let pd = b.prog(PD_WORDS);
-                det_at[d] = pd;
-                let pd = pd as usize;
-                let dl = b.lab(format_args!("{sl} d{d}"));
-                let ad = b.state(
-                    &dl,
-                    &[
-                        "is_activated",
-                        "left_time",
-                        "cool_down_time",
-                        "need_pre",
-                        "increment_count",
-                        "additional_time",
-                        "pre_wake_phase",
-                        "pre_wake_distance",
-                        "pre_wake_sentinel",
-                        "main_wake_phase",
-                        "main_wake_distance",
-                        "main_wake_sentinel",
-                    ],
-                );
-                // The CPU's wakes, the sentinel as an index in the collection (NOW for an empty collection).
-                let wake = |c: &SkillTriggerCollection| match *c {
-                    SkillTriggerCollection::Collection { start, wake, .. } => {
-                        (wake.phase, wake.distance, if wake.sentinel == NO_SENTINEL { NO_SENTINEL } else { wake.sentinel - start })
-                    }
-                    SkillTriggerCollection::Null => (i32::MIN, f32::NEG_INFINITY, NO_SENTINEL),
-                };
-                let (pre_wake, main_wake) = (wake(&det.pre_trigger), wake(&det.trigger));
-                for (k, v) in [
-                    (AD_IS_ACTIVATED, det.is_activated as u32),
-                    (AD_LEFT_TIME, f(det.left_time)),
-                    (AD_COOL_DOWN_TIME, f(det.cool_down_time)),
-                    (AD_NEED_PRE, det.is_need_pre_trigger_check as u32),
-                    (AD_INCREMENT_COUNT, det.time.increment_count as u32),
-                    (AD_ADDITIONAL_TIME, f(det.time.additional_ability_time)),
-                    (AD_PRE_WAKE_PHASE, pre_wake.0 as u32),
-                    (AD_PRE_WAKE_DISTANCE, f(pre_wake.1)),
-                    (AD_PRE_WAKE_SENTINEL, pre_wake.2),
-                    (AD_MAIN_WAKE_PHASE, main_wake.0 as u32),
-                    (AD_MAIN_WAKE_DISTANCE, f(main_wake.1)),
-                    (AD_MAIN_WAKE_SENTINEL, main_wake.2),
-                ] {
-                    b.s[(ad + k) as usize] = v;
-                }
-                let (pre_l, cond_l) = (b.lab(format_args!("{dl} pre")), b.lab(format_args!("{dl} cond")));
-                let (pre, pre_n, pre_f) = pack_collection(race, i, &mut b, &sm.triggers, &det.pre_trigger, &pre_l);
-                let (main, main_n, main_f) = pack_collection(race, i, &mut b, &sm.triggers, &det.trigger, &cond_l);
-                let t = &det.time;
-                let time_table: Vec<(f32, f32)> = match t.usage {
-                    2 => vec![
-                        (sp.AbilityTimeDiffDistanceTopCoefPerDistance, sp.AbilityTimeDiffDistanceTopCoefMin),
-                        (sp.AbilityTimeDiffDistanceTopCoefMax, 0.0),
-                    ],
-                    3 => asc(&sp.TimeRemainHpCoefAscArray, |e| (e.HpThreshold, e.Multiply)),
-                    7 => asc(&sp.TimeRemainHpCoefAscArray2, |e| (e.HpThreshold, e.Multiply)),
-                    5 => asc(&sp.BlockedSideMaxContinueTimePhaseMiddleRunAbilityTimeCoefAscArray1, |e| {
-                        (e.BlockedSideMaxContinueTimeThreshold as f32, e.Multiply)
-                    }),
-                    6 => asc(&sp.BlockedSideMaxContinueTimePhaseMiddleRunAbilityTimeCoefAscArray2, |e| {
-                        (e.BlockedSideMaxContinueTimeThreshold as f32, e.Multiply)
-                    }),
-                    4 => vec![(sp.OrderUpAddAbilityTimeMaxCount as f32, sp.OrderUpAddAbilityTime * t.ability_time_by_distance_rate)],
-                    _ => vec![],
-                };
-                let (tt, ttn) = b.table(&time_table);
-                let abilities = b.prog(det.abilities.len() as u32 * PA_WORDS);
-                for (a, slot) in det.abilities.iter().enumerate() {
-                    let pa = (abilities + a as u32 * PA_WORDS) as usize;
-                    let Some(ab) = slot else { continue };
-                    let al = b.lab(format_args!("{dl} a{a}"));
-                    let aa = b.state(&al, &["value_on_activate", "additional_activate_count", "aa_count", "run_count"]);
-                    let run_names: Vec<String> = if b.labels.is_some() {
-                        (0..MAX_RUNS).flat_map(|k| [format!("run{k} first"), format!("run{k} last")]).collect()
-                    } else {
-                        vec![String::new(); 2 * MAX_RUNS as usize]
-                    };
-                    let runs = b.state(&al, &run_names.iter().map(String::as_str).collect::<Vec<_>>());
-                    assert_eq!(runs, aa + AA_RUNS);
-                    let (aa_kind, aa_max, aa_count) = match ab.ability_additional_activate {
-                        SkillAbilityAdditionalActivate::Null => (0, 0, 0),
-                        SkillAbilityAdditionalActivate::OrderUp { additional_activate_max_count, additional_activate_count } => {
-                            (1, additional_activate_max_count, additional_activate_count)
-                        }
-                        SkillAbilityAdditionalActivate::ActivateAnySkill { additional_activate_max_count, additional_activate_count } => {
-                            (2, additional_activate_max_count, additional_activate_count)
-                        }
-                    };
-                    let id_runs = modifier_runs(&ab.modifiers);
-                    assert!(id_runs.len() <= MAX_RUNS as usize, "more modifier id runs than the GPU keeps");
-                    for (k, v) in [
-                        (AA_VALUE_ON_ACTIVATE, f(ab.ability_value_on_activate)),
-                        (AA_ADDITIONAL_ACTIVATE_COUNT, ab.additional_activate_count as u32),
-                        (AA_AA_COUNT, aa_count as u32),
-                        (AA_RUN_COUNT, id_runs.len() as u32),
-                    ] {
-                        b.s[(aa + k) as usize] = v;
-                    }
-                    for (k, &(lo, hi)) in id_runs.iter().enumerate() {
-                        b.s[(aa + AA_RUNS) as usize + 2 * k] = lo;
-                        b.s[(aa + AA_RUNS) as usize + 2 * k + 1] = hi;
-                    }
-                    let c = &ab.ability_value_with_usage;
-                    let (fixed, is_fixed, table) = value_tables(race, i, c);
-                    let (vt, vtn) = b.table(&table);
-                    for (k, v) in [
-                        (PA_PRESENT, 1),
-                        (PA_TYPE, ab.ability_type as u32),
-                        (PA_USAGE, c.usage as u32),
-                        (PA_BASE, f(c.ability_value_base)),
-                        (PA_FIXED_VALUE, f(fixed)),
-                        (PA_IS_FIXED, is_fixed as u32),
-                        (PA_TABLE, vt),
-                        (PA_TABLE_COUNT, vtn),
-                        (PA_TARGET_TYPE, ab.target.target_type as u32),
-                        (PA_TARGET_VALUE, ab.target.value_rh as u32),
-                        (PA_TARGET_IS_DEBUFF, ab.target.is_debuff as u32),
-                        (PA_AA_TYPE, ab.additional_activate_type as u32),
-                        (PA_AA_KIND, aa_kind),
-                        (PA_AA_MAX, aa_max as u32),
-                        (PA_STATE, aa),
-                    ] {
-                        b.p[pa + k as usize] = v;
-                    }
-                    assert_eq!(ab.target.owner, i);
-                }
-                for (k, v) in [
-                    (PD_DEFAULT_COOL_DOWN_TIME, f(det.default_cool_down_time)),
-                    (PD_TIME_USAGE, t.usage as u32),
-                    (PD_TIME_BASE, f(t.ability_time_base)),
-                    (PD_TIME_RATE, f(t.ability_time_by_distance_rate)),
-                    (PD_IS_TIME_INFINITE, det.is_time_infinite as u32),
-                    (PD_IS_NOT_ACTIVATE_SKILL, det.is_not_activate_skill as u32),
-                    (PD_IS_USE_DETAIL_COOL_DOWN, det.is_use_skill_detail_cool_down_time as u32),
-                    (PD_PRE, pre),
-                    (PD_PRE_COUNT, pre_n),
-                    (PD_PRE_FLAGS, pre_f),
-                    (PD_MAIN, main),
-                    (PD_MAIN_COUNT, main_n),
-                    (PD_MAIN_FLAGS, main_f),
-                    (PD_ABILITY_COUNT, det.abilities.len() as u32),
-                    (PD_ABILITIES, abilities),
-                    (PD_TIME_TABLE, tt),
-                    (PD_TIME_TABLE_COUNT, ttn),
-                    (PD_STATE, ad),
-                ] {
-                    b.p[pd + k as usize] = v;
-                }
+            b.p[ph + PH_LIVE_SKILL as usize] = s as u32;
+            b.p[ph + PH_LIVE_PS as usize] = record;
+        } else {
+            b.s.truncate(state_len);
+            if let Some(l) = &mut b.labels {
+                l.truncate(label_len);
             }
-            for (k, v) in [
-                (PS_ID, base.id as u32),
-                (PS_PRIORITY, base.priority as u32),
-                (PS_RARITY, m.rarity as u32),
-                (PS_IS_GENERAL, m.is_general_skill as u32),
-                (PS_TIME_MINUS_ONE, (m.details[0].float_ability_time == -1) as u32),
-                (PS_IS_SPECIFIC, specific as u32),
-                (PS_TAGS, tags_at),
-                (PS_TAG_COUNT, tags.len() as u32),
-                (PS_DETAIL0, det_at[0]),
-                (PS_DETAIL1, det_at[1]),
-                (PS_STATE, st),
-                (PS_SLEEP, sleep_at[s]),
-            ] {
-                b.p[ps + k as usize] = v;
-            }
+            pack_skill(race, &mut b, i, s, shared_ps, sleep, counter);
         }
     }
     b.p[PR_STATE_WORDS as usize] = b.s.len() as u32;
     SkillPack { program: b.p, state: b.s, labels: b.labels.unwrap_or_default() }
+}
+
+/// Packs skill `s` of horse `i`: its record at program offset `ps` (tagged with [`LIVE_TAG`] when the records go in
+/// the lane's state), its details, terms, abilities and tables, and their state. `sleep` and `counter` are the state
+/// offsets of its sleep distance and counters, laid out by the horse pass.
+fn pack_skill(race: &Race, b: &mut B, i: usize, s: usize, ps: u32, sleep: u32, counter: u32) {
+    let sm = &race.horses[i].skill_manager;
+    let entry = &race.input.horses[i];
+    let base = &sm.skills[s];
+    let sp = &race.data.param.Skill;
+    let tag_group1 = &sp.AbilityValueUsageTagGroup1Array;
+    let hl = b.lab(format_args!("h{i}"));
+    let m = &base.skill_master;
+    let sl = b.lab(format_args!("{hl} s{s} ({})", base.id));
+    let st = b.state(&sl, &["cool_down_time", "is_activate_enable"]);
+    b.s[st as usize] = f(base.cool_down_time);
+    b.s[st as usize + 1] = base.is_activate_enable as u32;
+    let own = sm.observed.as_ref().and_then(|o| o.own_rngs.get(s)).and_then(|r| r.as_ref());
+    let own_rng = match own {
+        Some(rng) => {
+            let names: Vec<String> = if b.labels.is_some() {
+                (0..crate::gpu::layout::RNG_WORDS).map(|k| format!("own_rng{k}")).collect()
+            } else {
+                vec![String::new(); crate::gpu::layout::RNG_WORDS as usize]
+            };
+            let at = b.state(&sl, &names.iter().map(String::as_str).collect::<Vec<_>>());
+            b.s[at as usize..at as usize + names.len()].copy_from_slice(&rng.random.words());
+            at
+        }
+        None => NO_OWN_RNG,
+    };
+    let observation = (own.is_some() as u32 * OBS_OBSERVED)
+        | (sm.is_silent(s) as u32 * OBS_SILENT)
+        | (entry.muted_skills.contains(&base.id) as u32 * OBS_MUTED);
+    let observation_word = if b.live_layout {
+        let at = b.state(&sl, &["observation"]);
+        b.s[at as usize] = observation;
+        at
+    } else {
+        observation
+    };
+    let tags = tag_ids(m);
+    let tags_at = b.prog(tags.len() as u32);
+    for (k, &t) in tags.iter().enumerate() {
+        b.pw(tags_at + k as u32, t as u32);
+    }
+    let specific = !tag_group1.is_empty() && tags.iter().any(|t| tag_group1.contains(t));
+    let mut det_at = [0u32; 2];
+    for (d, det) in base.details.iter().enumerate() {
+        let pd = b.prog(PD_WORDS);
+        det_at[d] = pd;
+        let dl = b.lab(format_args!("{sl} d{d}"));
+        let ad = b.state(
+            &dl,
+            &[
+                "is_activated",
+                "left_time",
+                "cool_down_time",
+                "need_pre",
+                "increment_count",
+                "additional_time",
+                "pre_wake_phase",
+                "pre_wake_distance",
+                "pre_wake_sentinel",
+                "main_wake_phase",
+                "main_wake_distance",
+                "main_wake_sentinel",
+            ],
+        );
+        // The CPU's wakes, the sentinel as an index in the collection (NOW for an empty collection).
+        let wake = |c: &SkillTriggerCollection| match *c {
+            SkillTriggerCollection::Collection { start, wake, .. } => {
+                (wake.phase, wake.distance, if wake.sentinel == NO_SENTINEL { NO_SENTINEL } else { wake.sentinel - start })
+            }
+            SkillTriggerCollection::Null => (i32::MIN, f32::NEG_INFINITY, NO_SENTINEL),
+        };
+        let (pre_wake, main_wake) = (wake(&det.pre_trigger), wake(&det.trigger));
+        for (k, v) in [
+            (AD_IS_ACTIVATED, det.is_activated as u32),
+            (AD_LEFT_TIME, f(det.left_time)),
+            (AD_COOL_DOWN_TIME, f(det.cool_down_time)),
+            (AD_NEED_PRE, det.is_need_pre_trigger_check as u32),
+            (AD_INCREMENT_COUNT, det.time.increment_count as u32),
+            (AD_ADDITIONAL_TIME, f(det.time.additional_ability_time)),
+            (AD_PRE_WAKE_PHASE, pre_wake.0 as u32),
+            (AD_PRE_WAKE_DISTANCE, f(pre_wake.1)),
+            (AD_PRE_WAKE_SENTINEL, pre_wake.2),
+            (AD_MAIN_WAKE_PHASE, main_wake.0 as u32),
+            (AD_MAIN_WAKE_DISTANCE, f(main_wake.1)),
+            (AD_MAIN_WAKE_SENTINEL, main_wake.2),
+        ] {
+            b.s[(ad + k) as usize] = v;
+        }
+        let (pre_l, cond_l) = (b.lab(format_args!("{dl} pre")), b.lab(format_args!("{dl} cond")));
+        let (pre, pre_n, pre_f) = pack_collection(race, i, b, &sm.triggers, &det.pre_trigger, &pre_l);
+        let (main, main_n, main_f) = pack_collection(race, i, b, &sm.triggers, &det.trigger, &cond_l);
+        let t = &det.time;
+        let time_table: Vec<(f32, f32)> = match t.usage {
+            2 => vec![
+                (sp.AbilityTimeDiffDistanceTopCoefPerDistance, sp.AbilityTimeDiffDistanceTopCoefMin),
+                (sp.AbilityTimeDiffDistanceTopCoefMax, 0.0),
+            ],
+            3 => asc(&sp.TimeRemainHpCoefAscArray, |e| (e.HpThreshold, e.Multiply)),
+            7 => asc(&sp.TimeRemainHpCoefAscArray2, |e| (e.HpThreshold, e.Multiply)),
+            5 => asc(&sp.BlockedSideMaxContinueTimePhaseMiddleRunAbilityTimeCoefAscArray1, |e| {
+                (e.BlockedSideMaxContinueTimeThreshold as f32, e.Multiply)
+            }),
+            6 => asc(&sp.BlockedSideMaxContinueTimePhaseMiddleRunAbilityTimeCoefAscArray2, |e| {
+                (e.BlockedSideMaxContinueTimeThreshold as f32, e.Multiply)
+            }),
+            4 => vec![(sp.OrderUpAddAbilityTimeMaxCount as f32, sp.OrderUpAddAbilityTime * t.ability_time_by_distance_rate)],
+            _ => vec![],
+        };
+        let (tt, ttn) = b.table(&time_table);
+        let abilities = b.prog(det.abilities.len() as u32 * PA_WORDS);
+        for (a, slot) in det.abilities.iter().enumerate() {
+            let pa = abilities + a as u32 * PA_WORDS;
+            let Some(ab) = slot else { continue };
+            let al = b.lab(format_args!("{dl} a{a}"));
+            let aa = b.state(&al, &["value_on_activate", "additional_activate_count", "aa_count", "run_count"]);
+            let run_names: Vec<String> = if b.labels.is_some() {
+                (0..MAX_RUNS).flat_map(|k| [format!("run{k} first"), format!("run{k} last")]).collect()
+            } else {
+                vec![String::new(); 2 * MAX_RUNS as usize]
+            };
+            let runs = b.state(&al, &run_names.iter().map(String::as_str).collect::<Vec<_>>());
+            assert_eq!(runs, aa + AA_RUNS);
+            let (aa_kind, aa_max, aa_count) = match ab.ability_additional_activate {
+                SkillAbilityAdditionalActivate::Null => (0, 0, 0),
+                SkillAbilityAdditionalActivate::OrderUp { additional_activate_max_count, additional_activate_count } => {
+                    (1, additional_activate_max_count, additional_activate_count)
+                }
+                SkillAbilityAdditionalActivate::ActivateAnySkill { additional_activate_max_count, additional_activate_count } => {
+                    (2, additional_activate_max_count, additional_activate_count)
+                }
+            };
+            let id_runs = modifier_runs(&ab.modifiers);
+            assert!(id_runs.len() <= MAX_RUNS as usize, "more modifier id runs than the GPU keeps");
+            for (k, v) in [
+                (AA_VALUE_ON_ACTIVATE, f(ab.ability_value_on_activate)),
+                (AA_ADDITIONAL_ACTIVATE_COUNT, ab.additional_activate_count as u32),
+                (AA_AA_COUNT, aa_count as u32),
+                (AA_RUN_COUNT, id_runs.len() as u32),
+            ] {
+                b.s[(aa + k) as usize] = v;
+            }
+            for (k, &(lo, hi)) in id_runs.iter().enumerate() {
+                b.s[(aa + AA_RUNS) as usize + 2 * k] = lo;
+                b.s[(aa + AA_RUNS) as usize + 2 * k + 1] = hi;
+            }
+            let c = &ab.ability_value_with_usage;
+            let (fixed, is_fixed, table) = value_tables(race, i, c);
+            let (vt, vtn) = b.table(&table);
+            for (k, v) in [
+                (PA_PRESENT, 1),
+                (PA_TYPE, ab.ability_type as u32),
+                (PA_USAGE, c.usage as u32),
+                (PA_BASE, f(c.ability_value_base)),
+                (PA_FIXED_VALUE, f(fixed)),
+                (PA_IS_FIXED, is_fixed as u32),
+                (PA_TABLE, vt),
+                (PA_TABLE_COUNT, vtn),
+                (PA_TARGET_TYPE, ab.target.target_type as u32),
+                (PA_TARGET_VALUE, ab.target.value_rh as u32),
+                (PA_TARGET_IS_DEBUFF, ab.target.is_debuff as u32),
+                (PA_AA_TYPE, ab.additional_activate_type as u32),
+                (PA_AA_KIND, aa_kind),
+                (PA_AA_MAX, aa_max as u32),
+                (PA_STATE, aa),
+            ] {
+                b.pw(pa + k, v);
+            }
+            assert_eq!(ab.target.owner, i);
+        }
+        for (k, v) in [
+            (PD_DEFAULT_COOL_DOWN_TIME, f(det.default_cool_down_time)),
+            (PD_TIME_USAGE, t.usage as u32),
+            (PD_TIME_BASE, f(t.ability_time_base)),
+            (PD_TIME_RATE, f(t.ability_time_by_distance_rate)),
+            (PD_IS_TIME_INFINITE, det.is_time_infinite as u32),
+            (PD_IS_NOT_ACTIVATE_SKILL, det.is_not_activate_skill as u32),
+            (PD_IS_USE_DETAIL_COOL_DOWN, det.is_use_skill_detail_cool_down_time as u32),
+            (PD_PRE, pre),
+            (PD_PRE_COUNT, pre_n),
+            (PD_PRE_FLAGS, pre_f),
+            (PD_MAIN, main),
+            (PD_MAIN_COUNT, main_n),
+            (PD_MAIN_FLAGS, main_f),
+            (PD_ABILITY_COUNT, det.abilities.len() as u32),
+            (PD_ABILITIES, abilities),
+            (PD_TIME_TABLE, tt),
+            (PD_TIME_TABLE_COUNT, ttn),
+            (PD_STATE, ad),
+        ] {
+            b.pw(pd + k, v);
+        }
+    }
+    for (k, v) in [
+        (PS_ID, base.id as u32),
+        (PS_PRIORITY, base.priority as u32),
+        (PS_RARITY, m.rarity as u32),
+        (PS_IS_GENERAL, m.is_general_skill as u32),
+        (PS_TIME_MINUS_ONE, (m.details[0].float_ability_time == -1) as u32),
+        (PS_IS_SPECIFIC, specific as u32),
+        (PS_TAGS, tags_at),
+        (PS_TAG_COUNT, tags.len() as u32),
+        (PS_DETAIL0, det_at[0]),
+        (PS_DETAIL1, det_at[1]),
+        (PS_STATE, st),
+        (PS_SLEEP, sleep),
+        (PS_OBSERVATION, observation_word),
+        (PS_OWN_RNG, own_rng),
+        (PS_COUNTERS, counter),
+    ] {
+        b.pw(ps + k, v);
+    }
+}
+
+/// The skill of horse `i` whose records go in the lane's state (`PH_LIVE_SKILL`): its last observed skill that is not
+/// silent, the one a skill trial adds. None when it has none.
+fn live_skill(race: &Race, i: usize) -> Option<usize> {
+    let sm = &race.horses[i].skill_manager;
+    let observed = |s: usize| sm.observed.as_ref().and_then(|o| o.own_rngs.get(s)).is_some_and(Option::is_some);
+    (0..sm.skills.len()).rev().find(|&s| observed(s) && !sm.is_silent(s))
+}
+
+/// Each skill of horse `i`, in its order, with its skill events and effect spans from the race's recording.
+pub fn skill_counts(race: &Race, i: usize) -> Vec<crate::gpu::simulate::SkillCount> {
+    let horse_index = race.horses[i].horse_data.horse_index as usize;
+    let rec = &race.recorder;
+    let skills = &race.horses[i].skill_manager.skills;
+    skills
+        .iter()
+        .map(|base| {
+            let is_event = |e: &&crate::api::Event| {
+                e.kind == crate::api::event_kind::SKILL && e.params[0] as usize == horse_index && e.params[1] == base.id
+            };
+            crate::gpu::simulate::SkillCount {
+                skill_id: base.id,
+                events: rec.events.iter().filter(is_event).count() as u32,
+                spans: rec.skill_spans.iter().filter(|p| p.horse == horse_index && p.skill_id == base.id).count() as u32,
+            }
+        })
+        .collect()
 }
 
 /// The distance below which the skill is dormant (`skill_state.glsl` skill_sleep_distance, which this must match

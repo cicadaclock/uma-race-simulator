@@ -333,7 +333,9 @@ fn run(args: &Args) -> Result<bool, String> {
         let _scope = unsafe { arena::open_scope() };
         lane_parts(&inputs[0], &data).2.state.len()
     };
-    let batch = args.batch.unwrap_or_else(|| gpu_run::batch_lanes(&gpu, first_skill_words)).min(n);
+    let observed = inputs.iter().any(|x| x.horses.iter().any(|h| !h.observed_skills.is_empty()));
+    let max_skill_bytes = gpu_run::skill_state_bytes(&gpu, observed);
+    let batch = args.batch.unwrap_or_else(|| gpu_run::batch_lanes(&gpu, first_skill_words, max_skill_bytes)).min(n);
     let (device_mem, host_mem) = gpu.memory_heaps();
     println!(
         "Batches of {batch} lanes ({}; device memory {} GB, system memory it sees {} GB, a buffer up to {:.1} GB: {} lanes of this lobby)",
@@ -341,10 +343,10 @@ fn run(args: &Args) -> Result<bool, String> {
         device_mem >> 30,
         host_mem >> 30,
         gpu.info.max_buffer_bytes as f64 / (1u64 << 30) as f64,
-        gpu_run::max_lanes(&gpu, first_skill_words)
+        gpu_run::max_lanes(&gpu, first_skill_words, max_skill_bytes)
     );
     let batches: Vec<&[RaceInput]> = inputs.chunks(batch).collect();
-    let mut staging = Some(Staging::new(&gpu, batches[0].len(), first_skill_words)?);
+    let mut staging = Some(Staging::new(&gpu, batches[0].len(), first_skill_words, max_skill_bytes)?);
     let mut next = Some(build(batches[0], staging.as_mut().map(|s| s.words_mut())));
     let mut prev: Option<gpu_run::Lanes> = None;
     let mut probe_split: Option<Vec<(&str, Duration)>> = None;
@@ -379,7 +381,7 @@ fn run(args: &Args) -> Result<bool, String> {
             Built::Prepared(p) => {
                 // The staging buffer for the next batches, as large as this one.
                 drop(staging.take());
-                staging = Some(Staging::new(&gpu, p.lanes.max(batch), p.skill_words)?);
+                staging = Some(Staging::new(&gpu, p.lanes.max(batch), p.skill_words, max_skill_bytes)?);
                 runner.upload_prepared(p)?
             }
         };

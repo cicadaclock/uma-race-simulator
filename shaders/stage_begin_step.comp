@@ -6,6 +6,7 @@
 #define PARAMS_BINDING 1
 #include "exact.glsl"
 #include "race_state.glsl"
+#include "analysis.glsl"
 
 layout(local_size_x = 64) in;
 layout(push_constant) uniform Push { uint lanes; float dt; } pc;
@@ -16,4 +17,5 @@ void main() {
     st_lanes = pc.lanes;
     if (r_race_done()) return;  // the race ended in an earlier step
     set_r_accumulate_time(r_accumulate_time() + pc.dt);
+    positioning_before_step();
 }

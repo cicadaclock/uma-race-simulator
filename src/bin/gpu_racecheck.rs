@@ -154,7 +154,8 @@ fn run(args: &Args) -> Result<bool, String> {
     let gpu = Gpu::new()?;
     println!("Device  {} — {} {}", gpu.info.name, gpu.info.driver_name, gpu.info.driver_info);
     let t0 = Instant::now();
-    let runner = Runner::new(&gpu)?;
+    // Its lanes may hold live skills (synth::lobby_varied's observed skills that are not silent).
+    let runner = Runner::with_options(&gpu, &[], true)?;
     println!("Kernels built in {:.1} s", t0.elapsed().as_secs_f64());
     let mut params: HashMap<DataEra, Buffer> = HashMap::new();
     for (era, data) in &datas {

@@ -200,14 +200,21 @@ pub struct Staging<'g> {
     pub skill: Buffer<'g>,
     pub lanes: usize,
     pub skill_words: usize,
+    /// The most bytes its skill state may grow to ([`skill_state_bytes`]).
+    pub max_skill_bytes: u64,
 }
 
 impl<'g> Staging<'g> {
-    /// Room for `lanes` lanes of `skill_words` skill state words.
-    pub fn new(gpu: &'g Gpu, lanes: usize, skill_words: usize) -> Result<Staging<'g>> {
+    /// Room for `lanes` lanes of `skill_words` skill state words, of at most `max_skill_bytes` in all
+    /// ([`skill_state_bytes`]). Err past that: a "past the device's limit" error, on which the batch is halved.
+    pub fn new(gpu: &'g Gpu, lanes: usize, skill_words: usize, max_skill_bytes: u64) -> Result<Staging<'g>> {
+        let skill_bytes = (skill_words.max(1) * lanes * 4) as u64;
+        if skill_bytes > max_skill_bytes {
+            return Err(format!("a skill state of {skill_bytes} bytes is past the device's limit of {max_skill_bytes} bytes"));
+        }
         let state = gpu.host_buffer((layout::LANE_PLANES as usize * lanes * 4) as u64)?;
-        let skill = gpu.host_buffer((skill_words.max(1) * lanes * 4) as u64)?;
-        Ok(Staging { state, skill, lanes, skill_words: skill_words.max(1) })
+        let skill = gpu.host_buffer(skill_bytes)?;
+        Ok(Staging { state, skill, lanes, skill_words: skill_words.max(1), max_skill_bytes })
     }
 
     /// The two buffers' words: (race state planes, skill state).
@@ -406,22 +413,35 @@ impl Lanes<'_> {
 /// How many lanes of `skill_words` skill state words a batch should have on this device: as many as fit in 60 % of
 /// the device memory this process can still have and, for the staging buffer, half of the system memory the device
 /// can see ([`Gpu::memory_available`]), in multiples of 4096, from 4096 to 65536, and no more than a buffer can hold
-/// ([`max_lanes`]). More lanes hide memory latency: on
+/// ([`max_lanes`], with `max_skill_bytes` of skill state from [`skill_state_bytes`]). More lanes hide memory latency: on
 /// the RX 7900 XT the GPU steps 2208 races/s with 16384 lanes, 3494 with 32768 and 3809 with 65536, where the largest
 /// kernels have as many waves as their registers allow.
-pub fn batch_lanes(gpu: &Gpu, skill_words: usize) -> usize {
+pub fn batch_lanes(gpu: &Gpu, skill_words: usize, max_skill_bytes: u64) -> usize {
     let per_lane = ((layout::LANE_PLANES as usize + skill_words) * 4) as u64;
     let (device, host) = gpu.memory_available();
     let fit = (device / 10 * 6).min(host / 2) / per_lane;
-    ((fit as usize) / 4096 * 4096).clamp(4096, 65536).min(max_lanes(gpu, skill_words))
+    ((fit as usize) / 4096 * 4096).clamp(4096, 65536).min(max_lanes(gpu, skill_words, max_skill_bytes))
+}
+
+/// The most bytes of skill state a batch of races with observed skills holds. On the RX 7900 XT (driver 26.8.1) such
+/// batches came back wrong past 2^31 bytes of skill state (the words of observed skills placed there: a superset of
+/// silent candidates, or a live skill's slot), and a kernel looping on such a word lost the device; batches without
+/// observed skills were right with 3.5 GB of it. The cause is not known.
+pub const MAX_SKILL_STATE_BYTES: u64 = 1 << 31;
+
+/// The most bytes of skill state a batch may hold: [`MAX_SKILL_STATE_BYTES`] when a race has observed skills
+/// (`observed`), else as much as a buffer can.
+pub fn skill_state_bytes(gpu: &Gpu, observed: bool) -> u64 {
+    if observed { gpu.info.max_buffer_bytes.min(MAX_SKILL_STATE_BYTES) } else { gpu.info.max_buffer_bytes }
 }
 
 /// The most lanes of `skill_words` skill state words whose state buffers a kernel can address
-/// (`DeviceInfo::max_buffer_bytes`: 4 GB at most), in whole waves. A lobby of 18 runners with many skills has twice
-/// the skill state of one of 10, and 65536 lanes of it would not fit a buffer.
-pub fn max_lanes(gpu: &Gpu, skill_words: usize) -> usize {
-    let words = (layout::LANE_PLANES as usize).max(skill_words).max(1) as u64;
-    ((gpu.info.max_buffer_bytes / (words * 4)) as usize / 64 * 64).max(64)
+/// (`DeviceInfo::max_buffer_bytes`: 4 GB at most) and whose skill state fits `max_skill_bytes`, in whole waves. A lobby
+/// of 18 runners with many skills has twice the skill state of one of 10, and 65536 lanes of it would not fit a buffer.
+pub fn max_lanes(gpu: &Gpu, skill_words: usize, max_skill_bytes: u64) -> usize {
+    let state = gpu.info.max_buffer_bytes / (layout::LANE_PLANES as u64 * 4);
+    let skill = max_skill_bytes.min(gpu.info.max_buffer_bytes) / (skill_words.max(1) as u64 * 4);
+    (state.min(skill) as usize / 64 * 64).max(64)
 }
 
 /// A step kernel's own subgroup size, unless UMA_GPU_WAVE sets one for all (0: the device's default for kernels).
@@ -447,6 +467,12 @@ impl<'g> Runner<'g> {
 
     /// The step kernels with some replaced by name (`replace`: name, SPIR-V), e.g. a probe that times part of one.
     pub fn with(gpu: &'g Gpu, replace: &[(&str, &[u8])]) -> Result<Runner<'g>> {
+        Self::with_options(gpu, replace, false)
+    }
+
+    /// [`Runner::with`], built with live slots when `live` is set: for lanes that may hold a live skill
+    /// (`gpu::skills::PR_FLAG_LIVE`). Such kernels run other lanes right too, slower.
+    pub fn with_options(gpu: &'g Gpu, replace: &[(&str, &[u8])], live: bool) -> Result<Runner<'g>> {
         let list: Vec<(&[u8], usize, u32)> = STEP_KERNELS
             .iter()
             .map(|&(name, spirv)| {
@@ -455,7 +481,7 @@ impl<'g> Runner<'g> {
             })
             .collect();
         let waves: Vec<u32> = STEP_KERNELS.iter().map(|&(name, _)| preferred_wave(gpu, name)).collect();
-        let kernels = gpu.kernels_sized(&list, &waves)?;
+        let kernels = gpu.kernels_specialized(&list, &waves, live)?;
         Ok(Runner { gpu, kernels })
     }
 

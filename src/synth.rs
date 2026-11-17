@@ -103,6 +103,8 @@ pub fn lobby(data: &GameData, instances: &[(i32, i32)], seed: u64, horses: usize
 /// Meeting, of uneven sizes, or one horse alone), team ranks, the race type and time of day, final grades, win and
 /// fan counts, newspaper marks, more than one player horse, and for some horses an alternative Wit. The skill
 /// conditions, targets and ability values that read them run on no plain lobby. About one lobby in four stays plain.
+/// About half also have the analysis hooks: a horse watching extra skills (observed and muted), one or two observed
+/// skills that are not silent, a muted skill, and tracked positioning.
 pub fn lobby_varied(data: &GameData, instances: &[(i32, i32)], seed: u64, horses: usize) -> RaceInput {
     let mut x = lobby(data, instances, seed, horses);
     // A generator of its own, so that the plain lobby of a seed stays what it was.
@@ -187,5 +189,47 @@ pub fn lobby_varied(data: &GameData, instances: &[(i32, i32)], seed: u64, horses
             x.horses = before;
         }
     }
+    if r.range(0, 1) == 1 {
+        add_analysis_hooks(data, &mut x, &mut r);
+    }
     x
+}
+
+/// The analysis hooks of [`lobby_varied`]: a horse with 10 to 60 extra skills that it only watches (observed and
+/// muted), one or two of its own skills observed but not muted, one muted skill on another horse (an upgrade's
+/// replaced tier is muted so), and positioning tracked on one to three horses.
+fn add_analysis_hooks(data: &GameData, x: &mut RaceInput, r: &mut Rng) {
+    let n = x.horses.len();
+    let mut skill_ids: Vec<i32> = data.skills.iter().filter(|(_, s)| s.is_general_skill == 1).map(|(&id, _)| id).collect();
+    skill_ids.sort();
+    let watcher = r.range(0, n as i32 - 1) as usize;
+    let h = &mut x.horses[watcher];
+    for _ in 0..r.range(1, 2) {
+        if let Some(s) = h.skills.get(r.range(0, h.skills.len() as i32 - 1).max(0) as usize).map(|s| s.skill_id) {
+            if !h.observed_skills.contains(&s) {
+                h.observed_skills.push(s);
+            }
+        }
+    }
+    let want = h.skills.len() + r.range(10, 60) as usize;
+    for _ in 0..400 {
+        if h.skills.len() >= want {
+            break;
+        }
+        let id = *r.pick(&skill_ids);
+        if !h.skills.iter().any(|s| s.skill_id == id) {
+            h.skills.push(SkillInput { skill_id: id, level: 1 });
+            h.observed_skills.push(id);
+            h.muted_skills.push(id);
+        }
+    }
+    let other = r.range(0, n as i32 - 1) as usize;
+    if other != watcher {
+        if let Some(s) = x.horses[other].skills.first().map(|s| s.skill_id) {
+            x.horses[other].muted_skills.push(s);
+        }
+    }
+    for _ in 0..r.range(1, 3) {
+        x.horses[r.range(0, n as i32 - 1) as usize].track_positioning = true;
+    }
 }

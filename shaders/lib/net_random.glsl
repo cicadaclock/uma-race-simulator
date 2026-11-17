@@ -14,7 +14,19 @@
 
 const uint NET_RANDOM_WORDS = 60u;
 
-#ifdef NET_RANDOM_IN_STATE
+#if defined(NET_RANDOM_IN_STATE) && defined(NET_RANDOM_SKILL_STREAMS)
+// The skill kernels: while an observed skill updates, rng_stream holds the skill state offset of its own generator
+// (skill::on_skill_stream), and every draw goes there. The accessors are defined in skill_state.glsl.
+const uint NO_RNG_STREAM = 0xffffffffu;
+uint rng_stream = NO_RNG_STREAM;
+uint S(uint w);
+void Sset(uint w, uint v);
+int rng_get(uint s, uint w) { return rng_stream == NO_RNG_STREAM ? int(r_rng(w)) : int(S(rng_stream + w)); }
+void rng_set(uint s, uint w, int v) {
+    if (rng_stream == NO_RNG_STREAM) set_r_rng(w, uint(v));
+    else Sset(rng_stream + w, uint(v));
+}
+#elif defined(NET_RANDOM_IN_STATE)
 int rng_get(uint s, uint w) { return int(r_rng(w)); }
 void rng_set(uint s, uint w, int v) { set_r_rng(w, uint(v)); }
 #else
