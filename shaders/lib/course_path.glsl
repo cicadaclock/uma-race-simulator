@@ -130,12 +130,27 @@ void lane_transform(float distance, out vec3 pos, out vec4 rot) {
     rot = quat_mul(q, vec4(crs_f(base + 12u), crs_f(base + 13u), crs_f(base + 14u), crs_f(base + 15u)));
 }
 
+// Fast bit-exact specialization of quat_rotate for p = (px, 0, 0): skips 10 FP64 ops & 6 VGPRs when non-zero!
+vec3 quat_rotate_x(vec4 q, float px_f) {
+    float y = q.y + q.y, z = q.z + q.z;
+    double yy = q.y * y, zz = q.z * z, xy = q.x * y, xz = q.x * z;
+    double wy = q.w * y, wz = q.w * z;
+    double px = double(px_f);
+    double ax = (1.0lf - (yy + zz)) * px;
+    double ay = (xy + wz) * px;
+    double az = (xz - wy) * px;
+    if (ax != 0.0lf && ay != 0.0lf && az != 0.0lf) {
+        return vec3(float(ax), float(ay), float(az));
+    }
+    return quat_rotate(q, vec3(px_f, 0.0, 0.0));
+}
+
 // lanes::calc_world_transform(...).pos_world: the lane-0 origin offset sideways by lane_distance * 11.25.
 vec3 world_position(float distance, float lane_distance) {
     vec3 origin;
     vec4 rot;
     lane_transform(distance, origin, rot);
-    vec3 r = quat_rotate(rot, vec3(lane_distance * 11.25, 0.0, 0.0));
+    vec3 r = quat_rotate_x(rot, lane_distance * 11.25);
     return vec3(r.x + origin.x, r.y + origin.y, r.z + origin.z);
 }
 
