@@ -71,7 +71,10 @@ int pk_calc_keep_mode(uint i) {
 // One GetRandom(100f): success iff r < log10(Wiz * 0.1) * val1.
 bool pk_wiz_roll(uint i, float val1) {
     float r = race_random_float(0u, 100.0);
-    float per = mathf_log10(stat_wiz_for(i, WIZ_POSITION_KEEP) * uintBitsToFloat(0x3dcccccdu)) * val1;  // 0.1f
+    float lg = (h_timed_mod_mask(i) & (1u << uint(MOD_WIZ))) == 0u
+        ? h_precomp_pk_wiz_log(i)
+        : mathf_log10(stat_wiz_for(i, WIZ_POSITION_KEEP) * uintBitsToFloat(0x3dcccccdu));  // 0.1f
+    float per = lg * val1;
     return !(per <= r);
 }
 

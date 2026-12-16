@@ -109,6 +109,47 @@ fn gen_glsl() -> String {
     g += "layout(std430, binding = LOBBY_BINDING) restrict readonly buffer LobbyData { uint lob[]; };\n";
     g += "uint lob_base;\n";
     g += "uint lob_get(uint off) { return lob[lob_base + off]; }\n\n";
+
+    // Write-through per-horse register cache (opt-in via #define UMA_HORSE_CACHE in update_horses):
+    // eliminates serialized global loads caused by runtime `st_lanes` aliasing barriers.
+    const CACHED_HORSE_FIELDS: &[&str] = &[
+        "distance",
+        "lane_distance",
+        "hp",
+        "last_speed",
+        "target_speed",
+        "phase",
+        "cur_order",
+        "mod_count",
+        "mod_mask",
+        "timed_mod_mask",
+        "block_horse",
+        "block_horse_in",
+        "block_horse_out",
+        "ot_count",
+    ];
+    let flag0_base = FIELDS
+        .iter()
+        .zip(&bases)
+        .find(|(f, _)| f.scope == Scope::HorseFlag)
+        .map(|(_, &(b, _))| b)
+        .unwrap();
+    g += "#ifdef UMA_HORSE_CACHE\n";
+    g += "uint hl_i = 0xffffffffu;\n";
+    g += "uint hl_flags0;\n";
+    for f in FIELDS.iter() {
+        if f.scope == Scope::Horse && f.len == 1 && CACHED_HORSE_FIELDS.contains(&f.name) {
+            let ty = match f.kind {
+                Kind::F32 => "float",
+                Kind::I32 => "int",
+                Kind::U32 => "uint",
+                _ => unreachable!(),
+            };
+            g += &format!("{ty} hl_{};\n", f.name);
+        }
+    }
+    g += "#endif\n\n";
+
     for (f, &(base, bit)) in FIELDS.iter().zip(&bases) {
         let w = words(f.kind);
         if f.scope == Scope::Param {
@@ -143,14 +184,36 @@ fn gen_glsl() -> String {
         }
         if f.scope == Scope::HorseFlag {
             let mask = 1u32 << bit;
-            g += &format!(
-                "bool h_{}(uint h) {{ return (st_get({base}u + h) & {mask}u) != 0u; }}\n",
-                f.name
-            );
-            g += &format!(
-                "void set_h_{}(uint h, bool v) {{ uint p = {base}u + h; uint w = st_get(p); uint nw = v ? (w | {mask}u) : (w & ~{mask}u); if (nw != w) st_set(p, nw); }}\n",
-                f.name
-            );
+            if base == flag0_base {
+                g += "#ifdef UMA_HORSE_CACHE\n";
+                g += &format!(
+                    "bool h_{}(uint h) {{ return (((h == hl_i ? hl_flags0 : st_get({base}u + h)) & {mask}u) != 0u); }}\n",
+                    f.name
+                );
+                g += &format!(
+                    "void set_h_{}(uint h, bool v) {{ if (h == hl_i) {{ uint nw = v ? (hl_flags0 | {mask}u) : (hl_flags0 & ~{mask}u); if (nw != hl_flags0) {{ hl_flags0 = nw; st_set({base}u + h, nw); }} }} else {{ uint p = {base}u + h; uint w = st_get(p); uint nw = v ? (w | {mask}u) : (w & ~{mask}u); if (nw != w) st_set(p, nw); }} }}\n",
+                    f.name
+                );
+                g += "#else\n";
+                g += &format!(
+                    "bool h_{}(uint h) {{ return (st_get({base}u + h) & {mask}u) != 0u; }}\n",
+                    f.name
+                );
+                g += &format!(
+                    "void set_h_{}(uint h, bool v) {{ uint p = {base}u + h; uint w = st_get(p); uint nw = v ? (w | {mask}u) : (w & ~{mask}u); if (nw != w) st_set(p, nw); }}\n",
+                    f.name
+                );
+                g += "#endif\n";
+            } else {
+                g += &format!(
+                    "bool h_{}(uint h) {{ return (st_get({base}u + h) & {mask}u) != 0u; }}\n",
+                    f.name
+                );
+                g += &format!(
+                    "void set_h_{}(uint h, bool v) {{ uint p = {base}u + h; uint w = st_get(p); uint nw = v ? (w | {mask}u) : (w & ~{mask}u); if (nw != w) st_set(p, nw); }}\n",
+                    f.name
+                );
+            }
             continue;
         }
         let (ty, load, store) = match f.kind {
@@ -172,9 +235,51 @@ fn gen_glsl() -> String {
             _ => unreachable!(),
         };
         let sep = if params.is_empty() { "" } else { ", " };
-        g += &format!("{ty} {prefix}{}({params}) {{ return {}; }}\n", f.name, load.replace("P", &plane));
-        g += &format!("void set_{prefix}{}({params}{sep}{ty} v) {{ {}; }}\n", f.name, store.replace("P", &plane));
+        if f.scope == Scope::Horse && f.len == 1 && CACHED_HORSE_FIELDS.contains(&f.name) {
+            let eq = match f.kind {
+                Kind::F32 => format!("floatBitsToUint(v) == floatBitsToUint(hl_{})", f.name),
+                _ => format!("v == hl_{}", f.name),
+            };
+            g += "#ifdef UMA_HORSE_CACHE\n";
+            g += &format!(
+                "{ty} h_{}(uint h) {{ return h == hl_i ? hl_{} : {}; }}\n",
+                f.name,
+                f.name,
+                load.replace("P", &plane)
+            );
+            g += &format!(
+                "void set_h_{}(uint h, {ty} v) {{ if (h == hl_i) {{ if ({eq}) return; hl_{} = v; }} {}; }}\n",
+                f.name,
+                f.name,
+                store.replace("P", &plane)
+            );
+            g += "#else\n";
+            g += &format!("{ty} {prefix}{}({params}) {{ return {}; }}\n", f.name, load.replace("P", &plane));
+            g += &format!("void set_{prefix}{}({params}{sep}{ty} v) {{ {}; }}\n", f.name, store.replace("P", &plane));
+            g += "#endif\n";
+        } else {
+            g += &format!("{ty} {prefix}{}({params}) {{ return {}; }}\n", f.name, load.replace("P", &plane));
+            g += &format!("void set_{prefix}{}({params}{sep}{ty} v) {{ {}; }}\n", f.name, store.replace("P", &plane));
+        }
     }
+    g += "#ifdef UMA_HORSE_CACHE\n";
+    g += "void hl_load(uint h) {\n";
+    g += "    hl_i = 0xffffffffu;\n";
+    g += &format!("    hl_flags0 = st_get({flag0_base}u + h);\n");
+    for (f, &(base, _)) in FIELDS.iter().zip(&bases) {
+        if f.scope == Scope::Horse && f.len == 1 && CACHED_HORSE_FIELDS.contains(&f.name) {
+            let rhs = match f.kind {
+                Kind::F32 => format!("uintBitsToFloat(st_get({base}u + h))"),
+                Kind::I32 => format!("int(st_get({base}u + h))"),
+                Kind::U32 => format!("st_get({base}u + h)"),
+                _ => unreachable!(),
+            };
+            g += &format!("    hl_{} = {rhs};\n", f.name);
+        }
+    }
+    g += "    hl_i = h;\n";
+    g += "}\n";
+    g += "#endif\n";
     g += "\n// Initialize lob_base (uniform SGPR broadcast when all lanes in a subgroup share a lobby).\n";
     g += "void lob_begin() {\n";
     g += "    uint m = r_lobby_base();\n";

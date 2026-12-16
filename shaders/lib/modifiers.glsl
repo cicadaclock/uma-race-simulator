@@ -64,7 +64,7 @@ void mod_remove_at(uint h, uint k) {
             }
         }
         if (!kept_timed) set_h_timed_mod_mask(h, h_timed_mod_mask(h) & ~(1u << uint(p)));
-    } else if (p == MOD_GUTS || p == MOD_POWER) {
+    } else if (p == MOD_GUTS || p == MOD_POWER || p == MOD_WIZ) {
         // Removing an infinite stat modifier invalidates precomputed stat cache.
         set_h_timed_mod_mask(h, h_timed_mod_mask(h) | (1u << uint(p)));
     }
@@ -86,7 +86,7 @@ void add_modifier(uint h, Modifier m) {
     if ((m.flags & MOD_INFINITE) == 0u) {
         set_h_timed_mod_count(h, h_timed_mod_count(h) + 1);
         set_h_timed_mod_mask(h, h_timed_mod_mask(h) | (1u << uint(m.param)));
-    } else if (m.param == MOD_GUTS || m.param == MOD_POWER) {
+    } else if (m.param == MOD_GUTS || m.param == MOD_POWER || m.param == MOD_WIZ) {
         // An infinite stat modifier added mid-race invalidates the precomputed stat cache.
         set_h_timed_mod_mask(h, h_timed_mod_mask(h) | (1u << uint(m.param)));
     }

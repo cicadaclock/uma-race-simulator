@@ -117,12 +117,23 @@ uint crowd_edge_horse(uint start, float g, bool is_in) {
     return cur;
 }
 
+// Streaming candidate scorer: identical order and strict '<' tie-breaker as buffering cand[], with 0 B scratch spill!
+void eval_overtake_cand(uint i, float lane, float c, bool f_in, bool f_out, inout float best, inout float best_score) {
+    float gap = lane - c;
+    float sc_skill = (f_in != f_out && ((f_in && gap > 0.0) || (f_out && 0.0 > gap))) ? 1.5 : 1.0;
+    float score = abs(float((double(lane_gap_coef_by_phase(i, gap)) * double(gap)) * double(sc_skill)));
+    if (score < best_score && check_enable_move_lane(i, c)) {
+        best = c;
+        best_score = score;
+    }
+}
+
 // Overtaking: the best free lane beside the targets (or straight ahead), weighted by phase and skills.
 float search_overtake(uint i) {
     float lane = h_lane_distance(i);
     if (!is_overtake_or_cool_down(i)) return lane;
-    float cand[2 * MAX_HORSES + 1u];
-    int nc = 0;
+    bool f_in = has_modifier(i, MOD_FORCE_OVERTAKE_IN), f_out = has_modifier(i, MOD_FORCE_OVERTAKE_OUT);
+    float best = lane, best_score = FLT_MAX;
     float min_target_dist = FLT_MAX;
     float d0 = h_distance(i);
     for (int t = 0; t < h_ot_count(i); t++) {
@@ -133,27 +144,18 @@ float search_overtake(uint i) {
         uint out_edge = crowd_edge_horse(o, LANE_1_9, false);
         float out_lane = h_lane_distance(out_edge) + CROWD_LANE_OFFSET;
         if (in_lane >= h_lane_distance_min(i) && !check_horse_exist(i, d0, h_distance(in_edge) + 0.5, in_lane - BOX_HALF, in_lane + BOX_HALF)) {
-            cand[nc++] = in_lane;
+            eval_overtake_cand(i, lane, in_lane, f_in, f_out, best, best_score);
         }
         if (h_lane_distance_max(i) >= out_lane && !check_horse_exist(i, d0, h_distance(out_edge) + 0.5, out_lane - BOX_HALF, out_lane + BOX_HALF)) {
-            cand[nc++] = out_lane;
+            eval_overtake_cand(i, lane, out_lane, f_in, f_out, best, best_score);
         }
     }
     if (h_phase(i) <= PHASE_MIDDLE && is_enable_in_move(i) && lane > HORSE_LANE) {
-        if (!check_horse_exist(i, d0, min_target_dist + 3.0, (lane - BOX_HALF) - HORSE_LANE, (lane + BOX_HALF) - HORSE_LANE)) cand[nc++] = lane - HORSE_LANE;
-    } else if (!check_horse_exist(i, d0, min_target_dist + 3.0, lane - BOX_HALF, lane + BOX_HALF)) {
-        cand[nc++] = lane;
-    }
-    // Lowest |score| wins, first wins ties.
-    float best = lane, best_score = FLT_MAX;
-    for (int k = 0; k < nc; k++) {
-        float c = cand[k];
-        float gap = lane - c;
-        float score = abs(float((double(lane_gap_coef_by_phase(i, gap)) * double(gap)) * double(lane_gap_coef_by_skill(i, gap))));
-        if (score < best_score && check_enable_move_lane(i, c)) {
-            best = c;
-            best_score = score;
+        if (!check_horse_exist(i, d0, min_target_dist + 3.0, (lane - BOX_HALF) - HORSE_LANE, (lane + BOX_HALF) - HORSE_LANE)) {
+            eval_overtake_cand(i, lane, lane - HORSE_LANE, f_in, f_out, best, best_score);
         }
+    } else if (!check_horse_exist(i, d0, min_target_dist + 3.0, lane - BOX_HALF, lane + BOX_HALF)) {
+        eval_overtake_cand(i, lane, lane, f_in, f_out, best, best_score);
     }
     // A further-out last-move-out or skill-pinned lane overrides a pick that is not inward.
     if (h_lp_use_extra(i)) {
@@ -219,7 +221,7 @@ float calc_lane_move_speed(uint i, float dt) {
     float target = float((double(pw) * double(p_lane_move_speed_pow_coef()) + double(add)) * double(base));
     if (h_phase(i) < PHASE_END) {
         if (r_first_move_lane_point() >= h_distance(i)) {
-            float rate = div_rn32(h_lane_distance(i), h_lane_distance_max(i));
+            float rate = div_rn32_fast(h_lane_distance(i), h_lane_distance_max(i));
             target = float(double(target) * (double(rate) * double(p_lane_move_speed_out_coef()) + 1.0lf));
         }
     } else {

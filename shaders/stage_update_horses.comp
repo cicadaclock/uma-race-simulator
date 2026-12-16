@@ -11,6 +11,7 @@
 #define SORT_CAP 104
 // The introsort and the last spurt's candidates in scratch planes (last_spurt.glsl).
 #define SORT_SCRATCH 0u
+#define UMA_HORSE_CACHE
 #include "exact.glsl"
 #include "race_state.glsl"
 #include "net_random.glsl"

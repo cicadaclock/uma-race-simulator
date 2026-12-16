@@ -969,10 +969,16 @@ impl Gpu {
                     .collect();
                 unsafe { d.update_descriptor_sets(&writes, &[]) };
             }
+            let has_indirect = indirect.iter().any(Option::is_some);
             self.submit(|cb| unsafe {
+                let dst_access = vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | if has_indirect { vk::AccessFlags::INDIRECT_COMMAND_READ } else { vk::AccessFlags::empty() };
+                let dst_stage = vk::PipelineStageFlags::COMPUTE_SHADER
+                    | if has_indirect { vk::PipelineStageFlags::DRAW_INDIRECT } else { vk::PipelineStageFlags::empty() };
                 let mb = [vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::INDIRECT_COMMAND_READ)];
+                    .dst_access_mask(dst_access)];
                 let mut q = 0u32;
                 if let Some(pool) = timestamps {
                     d.cmd_reset_query_pool(cb, pool, 0, kernels.len() as u32 * repeats + 1);
@@ -994,7 +1000,7 @@ impl Gpu {
                         d.cmd_pipeline_barrier(
                             cb,
                             vk::PipelineStageFlags::COMPUTE_SHADER,
-                            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::DRAW_INDIRECT,
+                            dst_stage,
                             vk::DependencyFlags::empty(),
                             &mb,
                             &[],

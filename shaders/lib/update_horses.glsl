@@ -46,7 +46,7 @@ void ai_decisions(uint i, float dt) {
 // Returns the distance moved.
 float run_ai(uint i, float dt) {
     if (mathf_approximately(dt, 0.0)) return 0.0;
-    set_h_lane_move_speed(i, 0.0);
+    if (floatBitsToUint(h_lane_move_speed(i)) != 0u) set_h_lane_move_speed(i, 0.0);
     if (h_delay_time(i) > 0.0) {
         float d = h_delay_time(i) - dt;
         set_h_delay_time(i, d);
@@ -74,7 +74,7 @@ float run_ai(uint i, float dt) {
         if (h_hp(i) <= 0.0) set_h_is_hp_empty_on_race(i, true);
     }
     update_phase(i);
-    set_h_prev_elapsed_time(i, dt);
+    if (floatBitsToUint(h_prev_elapsed_time(i)) != floatBitsToUint(dt)) set_h_prev_elapsed_time(i, dt);
     return moved;
 }
 
@@ -109,16 +109,24 @@ void update_block_time(uint i, float dt) {
     int front = h_block_horse(i);
     bool front_hp_empty = front >= 0 && h_hp(uint(front)) <= 0.0;
     bool side = h_block_horse_in(i) >= 0 || h_block_horse_out(i) >= 0;
-    if (front >= 0) set_h_block_front_accumulate_time(i, h_block_front_accumulate_time(i) + dt);
-    set_h_block_front_continue_time(i, front >= 0 ? h_block_front_continue_time(i) + dt : 0.0);
-    set_h_block_front_hp_empty_time(i, front_hp_empty ? h_block_front_hp_empty_time(i) + dt : 0.0);
+    if (front >= 0) {
+        set_h_block_front_accumulate_time(i, h_block_front_accumulate_time(i) + dt);
+        set_h_block_front_continue_time(i, h_block_front_continue_time(i) + dt);
+    } else if (floatBitsToUint(h_block_front_continue_time(i)) != 0u) {
+        set_h_block_front_continue_time(i, 0.0);
+    }
+    if (front_hp_empty) {
+        set_h_block_front_hp_empty_time(i, h_block_front_hp_empty_time(i) + dt);
+    } else if (floatBitsToUint(h_block_front_hp_empty_time(i)) != 0u) {
+        set_h_block_front_hp_empty_time(i, 0.0);
+    }
     if (side) {
         float t = h_block_side_continue_time(i) + dt;
         set_h_block_side_continue_time(i, t);
         // Per-phase maximum; Finished has no entry.
         int ph = h_phase(i);
         if (ph >= 0 && ph < 4 && h_block_side_max_by_phase(i, uint(ph)) < t) set_h_block_side_max_by_phase(i, uint(ph), t);
-    } else {
+    } else if (floatBitsToUint(h_block_side_continue_time(i)) != 0u) {
         set_h_block_side_continue_time(i, 0.0);
     }
 }
@@ -165,6 +173,9 @@ void check_finished(uint i) {
 }
 
 bool update_horse(uint i, float dt) {
+#ifdef UMA_HORSE_CACHE
+    hl_load(i);
+#endif
     update_min_speed(i);
     update_hp_by_skill(i);
     advance(i, dt);
@@ -190,6 +201,9 @@ void update_horses_stage(float dt) {
         bool f = update_horse(i, dt);
         all_finished = all_finished && f;
     }
+#ifdef UMA_HORSE_CACHE
+    hl_i = 0xffffffffu;
+#endif
     set_r_frame_all_finished(all_finished);
 }
 

@@ -15,6 +15,8 @@ pub const SELFTEST_RNG: &[u8] = spv!("selftest_rng");
 
 /// gpu_mathcheck: Mathf.Pow / Mathf.Log10 call sites over a range of stats.
 pub const MATHCHECK: &[u8] = spv!("mathcheck");
+pub const STAGE_PRE_STEP: &[u8] = spv!("stage_pre_step");
+pub const STAGE_POST_STEP: &[u8] = spv!("stage_post_step");
 /// Stage::PreUpdate.
 pub const STAGE_PRE_UPDATE: &[u8] = spv!("stage_pre_update");
 /// Stage::SkillsFirst / SkillsSecond (bindings: state, params, -, skill program, skill state).
@@ -42,6 +44,8 @@ pub const ALL: &[(&str, &[u8])] = &[
     ("selftest_ops", SELFTEST_OPS),
     ("selftest_rng", SELFTEST_RNG),
     ("mathcheck", MATHCHECK),
+    ("stage_pre_step", STAGE_PRE_STEP),
+    ("stage_post_step", STAGE_POST_STEP),
     ("stage_pre_update", STAGE_PRE_UPDATE),
     ("stage_skills_first", STAGE_SKILLS_FIRST),
     ("stage_skills_second", STAGE_SKILLS_SECOND),

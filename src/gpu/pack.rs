@@ -320,15 +320,33 @@ fn pack_update_horses(s: &mut LaneState, race: &Race, h: usize) {
     };
     let perm_guts = perm_stat(SkillModifierParam::Guts, x.base_guts_adjusted);
     let perm_pow = perm_stat(SkillModifierParam::Power, x.base_pow_adjusted);
+    let pk_wiz_base = if (x.horse_data.race_param.wiz_alt_mechanics & crate::api::wiz_mechanic::POSITION_KEEP) != 0 {
+        x.base_wiz_adjusted_alt
+    } else {
+        x.base_wiz_adjusted
+    };
+    let perm_wiz_pk = perm_stat(SkillModifierParam::Wiz, pk_wiz_base);
     let precomp_min_speed = (((perm_guts * p.Speed.MinSpeedGutsCoefSqrt).sqrt() as f64) * (p.Speed.MinSpeedGutsCoef as f64)
         + (x.race_default_min_speed as f64)) as f32;
     let precomp_hp_guts = ((p.Hp.HpGutsCoef as f64) / ((perm_guts * p.Hp.HpGutsCoefSqrt).sqrt() as f64) + 1.0) as f32;
     let precomp_pow_sqrt = (perm_pow * p.AccelPowCoefSqrt).sqrt();
     let precomp_up_slope_inv_pow = (p.Slope.UpSlopeAddSpeedVal1 as f64) / (perm_pow as f64);
+    let precomp_ct_add = crate::sim::util::mathf_pow(p.CompeteTop.AddParam1Coef1 * perm_guts, p.CompeteTop.AddParam1Coef2) * p.CompeteTop.AddParam1Coef3;
+    let precomp_cf_add_speed = crate::sim::util::mathf_pow(p.CompeteFight.AddParam1Coef1 * perm_guts, p.CompeteFight.AddParam1Coef2) * p.CompeteFight.AddParam1Coef3;
+    let precomp_cf_add_accel = crate::sim::util::mathf_pow(p.CompeteFight.AddParam2Coef1 * perm_guts, p.CompeteFight.AddParam2Coef2) * p.CompeteFight.AddParam2Coef3;
+    let precomp_lane_move_add = crate::sim::util::mathf_pow(perm_pow * p.Skill.LaneMoveAddParam1, p.Skill.LaneMoveAddParam2);
+    let precomp_ls_guts_add = crate::sim::util::mathf_pow(perm_guts * p.LastSpurtTargetSpeedGutsCoef1, p.LastSpurtTargetSpeedGutsPow);
+    let precomp_pk_wiz_log = crate::sim::util::mathf_log10(perm_wiz_pk * 0.1f32);
     s.f32(H_PRECOMP_MIN_SPEED.horse(h), precomp_min_speed);
     s.f32(H_PRECOMP_HP_GUTS.horse(h), precomp_hp_guts);
     s.f32(H_PRECOMP_POW_SQRT.horse(h), precomp_pow_sqrt);
     s.f64(H_PRECOMP_UP_SLOPE_INV_POW.horse(h), precomp_up_slope_inv_pow);
+    s.f32(H_PRECOMP_CT_ADD.horse(h), precomp_ct_add);
+    s.f32(H_PRECOMP_CF_ADD_SPEED.horse(h), precomp_cf_add_speed);
+    s.f32(H_PRECOMP_CF_ADD_ACCEL.horse(h), precomp_cf_add_accel);
+    s.f32(H_PRECOMP_LANE_MOVE_ADD.horse(h), precomp_lane_move_add);
+    s.f32(H_PRECOMP_LS_GUTS_ADD.horse(h), precomp_ls_guts_add);
+    s.f32(H_PRECOMP_PK_WIZ_LOG.horse(h), precomp_pk_wiz_log);
     let c = &x.accel.phase_accel_coef;
     for (k, v) in [c.start, c.middle, c.end, c.last].into_iter().enumerate() {
         s.f32(H_PHASE_ACCEL_COEF.horse_k(h, k), v);
@@ -390,6 +408,8 @@ fn pack_update_horses(s: &mut LaneState, race: &Race, h: usize) {
     let ot = &ai.overtake_targets.targets;
     assert!(ot.len() <= MAX_HORSES as usize);
     s.i32(H_OT_COUNT.horse(h), ot.len() as i32);
+    let ot_mask = ot.iter().fold(0u32, |m, &j| m | (1u32 << j));
+    s.u32(H_OT_MASK.horse(h), ot_mask);
     for k in 0..MAX_HORSES as usize {
         s.i32(H_OT_TARGETS.horse_k(h, k), ot.get(k).map_or(0, |&j| j as i32));
     }

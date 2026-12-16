@@ -7,14 +7,17 @@
 
 float ct_add_target_speed(uint i) {
     if (!h_is_compete_top(i)) return 0.0;
+    if ((h_timed_mod_mask(i) & (1u << uint(MOD_GUTS))) == 0u) return h_precomp_ct_add(i);
     return mathf_pow(p_ct_add_param1_coef1() * stat_guts(i), p_ct_add_param1_coef2()) * p_ct_add_param1_coef3();
 }
 float cf_add_target_speed(uint i) {
     if (!h_is_compete_fight(i)) return 0.0;
+    if ((h_timed_mod_mask(i) & (1u << uint(MOD_GUTS))) == 0u) return h_precomp_cf_add_speed(i);
     return mathf_pow(p_cf_add_param1_coef1() * stat_guts(i), p_cf_add_param1_coef2()) * p_cf_add_param1_coef3();
 }
 float cf_add_accel(uint i) {
     if (!h_is_compete_fight(i)) return 0.0;
+    if ((h_timed_mod_mask(i) & (1u << uint(MOD_GUTS))) == 0u) return h_precomp_cf_add_accel(i);
     return mathf_pow(p_cf_add_param2_coef1() * stat_guts(i), p_cf_add_param2_coef2()) * p_cf_add_param2_coef3();
 }
 
@@ -72,7 +75,9 @@ void calc_target_speed(uint i) {
     if (h_force_in_move(i)) t = t + h_force_in_move_add(i);
     t = apply_modifier(i, MOD_TARGET_SPEED, t);
     if (!mathf_approximately(h_lane_distance(i), h_prev_lane_distance(i)) && has_modifier(i, MOD_TARGET_SPEED_ON_MOVE_LANE)) {
-        t = t + mathf_pow(stat_pow(i) * p_lane_move_add_param1(), p_lane_move_add_param2());
+        t = t + ((h_timed_mod_mask(i) & (1u << uint(MOD_POWER))) == 0u
+            ? h_precomp_lane_move_add(i)
+            : mathf_pow(stat_pow(i) * p_lane_move_add_param1(), p_lane_move_add_param2()));
     }
     float slope = 0.0;
     if (h_slope_type(i) == SLOPE_UP) {

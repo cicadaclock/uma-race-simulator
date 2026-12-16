@@ -16,13 +16,18 @@ float abs_keep_neg_zero(float x) { return 0.0 > x ? -x : x; }
 bool check_front_block(float distance_gap, float lane_gap_abs) {
     float fbdg = p_front_block_distance_gap();
     if (0.0 >= distance_gap || distance_gap >= fbdg) return false;
-    float tol = float((1.0lf - div_rn64(double(distance_gap), double(fbdg)) * double(uintBitsToFloat(0x3F19999Au))) * double(p_front_block_lane_gap()));
+    float fblg = p_front_block_lane_gap();
+    if (lane_gap_abs > fblg) return false;
+    float tol = float((1.0lf - div_rn64_fast(double(distance_gap), double(fbdg)) * double(uintBitsToFloat(0x3F19999Au))) * double(fblg));
     return !(lane_gap_abs > tol);
 }
 
 bool is_visible(float v, float distance_gap, float lane_gap_abs) {
     if (0.0 >= v || 0.0 > distance_gap || distance_gap > v) return false;
-    double w = (div_rn64(double(distance_gap), double(v)) * double(uintBitsToFloat(0x3F238E39u)) + double(uintBitsToFloat(0x3DE38E39u))) * 0.5lf;
+    // w is in [0.05555555..., 0.375] for distance_gap in [0, v]: fast-path avoids div_rn64_fast on ~85% of checks!
+    if (lane_gap_abs > 0.3755) return false;
+    if (lane_gap_abs < 0.0555) return true;
+    double w = (div_rn64_fast(double(distance_gap), double(v)) * double(uintBitsToFloat(0x3F238E39u)) + double(uintBitsToFloat(0x3DE38E39u))) * 0.5lf;
     return !(lane_gap_abs > float(w));
 }
 
@@ -42,7 +47,7 @@ uint lowest(uint set) { return uint(findLSB(set)); }
 void update_around_horses_param(uint i, float dt) {
     uint n = uint(r_num_horses());
     float vision = visible_distance(i);
-    float my_distance = r_sv_distance(i), my_lane_sv = r_sv_lane(i), my_speed = r_sv_last_speed(i);
+    float my_distance = r_sv_distance(i), my_lane_sv = r_sv_lane(i);
     float ssd = p_surround_side_distance(), ssl = p_surround_side_lane(), sd = p_surround_distance(), sl = p_surround_lane();
     float nd = p_near_distance(), nl = p_near_lane(), cfl = p_compete_fight_lane_gap(), cfd = p_compete_fight_distance_gap();
     float sbd = p_side_block_distance_gap(), sbl = p_side_block_lane_gap(), fbd = p_front_block_distance_gap();
@@ -53,7 +58,6 @@ void update_around_horses_param(uint i, float dt) {
         float distance_abs = abs_keep_neg_zero(distance);
         float lane = r_sv_lane(j) - my_lane_sv;
         float lane_abs = abs_keep_neg_zero(lane);
-        float speed = my_speed - r_sv_last_speed(j);
         // The gaps themselves are not stored (race_state.glsl computes them from the snapshot where read).
         uint bit = 1u << j;
         if (ssd >= distance_abs && lane >= 0.0 && ssl >= lane) surround_out |= bit;
@@ -115,8 +119,8 @@ void update_around_horses_param(uint i, float dt) {
     uint fr = front & ahead;
     while (fr != 0u) {
         uint j = lowest(fr);
-        float distance = h_ar_distance_gap(i, j);
-        if (check_front_block(distance, h_ar_lane_gap_abs(i, j)) && min_front > distance) {
+        float distance = r_sv_distance(j) - my_distance;
+        if (check_front_block(distance, abs_keep_neg_zero(r_sv_lane(j) - my_lane_sv)) && min_front > distance) {
             min_front = distance;
             block_horse = int(j);
         }
@@ -126,18 +130,18 @@ void update_around_horses_param(uint i, float dt) {
     set_h_block_horse_out(i, findMSB(sd_set & lane_outside));
     set_h_block_horse_in(i, findMSB(sd_set & ~lane_outside));
     set_h_block_horse(i, block_horse);
-    float my_lane = h_lane_distance(i);
+    float my_lane = my_lane_sv;
     float in_lane_space = my_lane;
     uint near_inside = side_near & ahead & lane_inside;
     while (near_inside != 0u) {
-        float gap = h_ar_lane_gap_abs(i, lowest(near_inside));
+        float gap = abs_keep_neg_zero(r_sv_lane(lowest(near_inside)) - my_lane_sv);
         if (in_lane_space > gap) in_lane_space = gap;
         near_inside &= near_inside - 1u;
     }
     float out_lane_space = h_lane_distance_max(i) - my_lane;
     uint near_outside = side_near & ahead & lane_outside;
     while (near_outside != 0u) {
-        float gap = h_ar_lane_gap_abs(i, lowest(near_outside));
+        float gap = abs_keep_neg_zero(r_sv_lane(lowest(near_outside)) - my_lane_sv);
         if (out_lane_space > gap) out_lane_space = gap;
         near_outside &= near_outside - 1u;
     }
@@ -146,7 +150,7 @@ void update_around_horses_param(uint i, float dt) {
         uint s = seen & ahead;
         while (s != 0u) {
             uint j = lowest(s);
-            if (is_visible(vision, h_ar_distance_gap(i, j), h_ar_lane_gap_abs(i, j))) {
+            if (is_visible(vision, r_sv_distance(j) - my_distance, abs_keep_neg_zero(r_sv_lane(j) - my_lane_sv))) {
                 visible_mask |= 1u << j;
             }
             s &= s - 1u;
@@ -171,7 +175,7 @@ void update_after_goal_time(uint i, float dt) {
 void pre_update(float dt) {
     snapshot_scan_view();
     for (uint i = 0u; i < uint(r_num_horses()); i++) {
-        set_h_move_distance(i, 0.0);
+        if (floatBitsToUint(h_move_distance(i)) != 0u) set_h_move_distance(i, 0.0);
         update_around_horses_param(i, dt);
         update_after_goal_time(i, dt);
         update_modifiers(i, dt);

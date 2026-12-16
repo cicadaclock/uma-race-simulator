@@ -17,18 +17,16 @@ use super::layout::{self, LaneState};
 use super::{Buffer, Gpu, Kernel, KernelStats, as_bytes, pack, shaders, skills};
 use crate::sim::race::{DT, Race};
 
-/// One step (`tick::step`): begin_step, pre_update, skills_second (priority-0), update_horses,
-/// field, post_update, order, end_of_frame, end_step. (Priority-1 skills do not exist in current data.)
-pub const STEP_KERNELS: [(&str, &[u8]); 9] = [
-    ("begin_step", shaders::STAGE_BEGIN_STEP),
-    ("pre_update", shaders::STAGE_PRE_UPDATE),
+/// One step (`tick::step`), fused into 4 lean kernels (4 barriers instead of 9):
+/// * `pre_step`: begin_step + pre_update
+/// * `skills_second`: priority-0 skill triggers & activations
+/// * `update_horses`: AI decisions, movement, HP, overtake, timers, finish check
+/// * `post_step`: field + post_update + order/finish + end_of_frame + end_step
+pub const STEP_KERNELS: [(&str, &[u8]); 4] = [
+    ("pre_step", shaders::STAGE_PRE_STEP),
     ("skills_second", shaders::STAGE_SKILLS_SECOND),
     ("update_horses", shaders::STAGE_UPDATE_HORSES),
-    ("field", shaders::STAGE_FIELD),
-    ("post_update", shaders::STAGE_POST_UPDATE),
-    ("order", shaders::STAGE_ORDER),
-    ("end_of_frame", shaders::STAGE_END_OF_FRAME),
-    ("end_step", shaders::STAGE_END_STEP),
+    ("post_step", shaders::STAGE_POST_STEP),
 ];
 
 /// Every kernel's buffers: state, params, course blocks, skill programs, skill state, lobby data.
@@ -462,7 +460,7 @@ pub fn batch_lanes(gpu: &Gpu, skill_words: usize, max_skill_bytes: u64) -> usize
     let per_lane = ((layout::LANE_PLANES as usize + skill_words) * 4) as u64;
     let (device, host) = gpu.memory_available();
     let fit = (device / 10 * 6).min(host / 2) / per_lane;
-    ((fit as usize) / 4096 * 4096).clamp(4096, 65536).min(max_lanes(gpu, skill_words, max_skill_bytes))
+    ((fit as usize) / 4096 * 4096).clamp(4096, 131072).min(max_lanes(gpu, skill_words, max_skill_bytes))
 }
 
 /// The most bytes of skill state a batch of races with observed skills holds. On the RX 7900 XT (driver 26.8.1) such

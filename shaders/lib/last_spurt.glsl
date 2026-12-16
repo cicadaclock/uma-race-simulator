@@ -11,7 +11,7 @@
 const int LS_MAX_CANDIDATES = 101;
 
 // LastSpurtCalcParam of the calculation in progress.
-float lsp_cur_distance, lsp_hp, lsp_speed, lsp_guts, lsp_wiz, lsp_bts, lsp_multi_hp_sub, lsp_pdc, lsp_rbs;
+float lsp_cur_distance, lsp_hp, lsp_speed, lsp_guts, lsp_wiz, lsp_bts, lsp_multi_hp_sub, lsp_pdc, lsp_rbs, lsp_guts_factor;
 int lsp_phase, lsp_course_distance;
 float ls_base_add;
 int ls_goal_buffer;
@@ -39,8 +39,13 @@ float ls_remain_distance() {
     return r > 0.0 ? r : 0.0;
 }
 
-float ls_hp_per_sec(float v) { return hp_per_sec(lsp_rbs, p_hp_rate_normal(), lsp_multi_hp_sub, lsp_phase, lsp_guts, v); }
-float ls_need_hp(float v, float distance) { return calc_need_hp(lsp_rbs, lsp_multi_hp_sub, lsp_phase, lsp_guts, v, distance); }
+float ls_hp_per_sec(float v) {
+    float gap = div_rn32_fast(mathf_pow2((v - lsp_rbs) + p_hp_speed_gap_param1()), p_hp_speed_gap_param1_pow());
+    float x = float(double(gap) * double(p_hp_dec_base()) * double(p_hp_rate_normal()) * double(lsp_multi_hp_sub));
+    if (lsp_phase >= PHASE_END) x = x * lsp_guts_factor;
+    return x;
+}
+float ls_need_hp(float v, float distance) { return div_rn32_fast(distance, v) * ls_hp_per_sec(v); }
 
 // Longest spurt at vs (the rest at vn) the HP allows, searched in 30 m steps and starting before start_max.
 bool ls_calc_spurt_distance(float vs, float vn, float start_max, out float start, out float time) {
@@ -48,16 +53,15 @@ bool ls_calc_spurt_distance(float vs, float vn, float start_max, out float start
     float hs = ls_hp_per_sec(vs), hn = ls_hp_per_sec(vn);
     float d = remain;
     while (d > 0.0) {
-        float t1 = div_rn32(d, vs);
-        float t2 = div_rn32(remain - d, vn);
+        float s = float(lsp_course_distance - ls_goal_buffer) - d;
+        if (!(start_max > s)) break;
+        float t1 = div_rn32_fast(d, vs);
+        float t2 = div_rn32_fast(remain - d, vn);
         // The comparison sees the f64 sum.
         if (double(lsp_hp) >= double(hs) * double(t1) + double(t2) * double(hn)) {
-            float s = float(lsp_course_distance - ls_goal_buffer) - d;
-            if (start_max > s) {
-                start = s;
-                time = t2 + t1;
-                return true;
-            }
+            start = s;
+            time = t2 + t1;
+            return true;
         }
         d = d + -30.0;
     }
@@ -134,12 +138,15 @@ void ls_speed_down_next(float v, float start_max, out float out_d, out float out
 }
 
 // calc_last_spurt on a fresh LastSpurt (start -1, target speed = race base speed, result False).
-void calc_last_spurt(out int result, out float start_distance, out float target_speed) {
+void calc_last_spurt(uint i, out int result, out float start_distance, out float target_speed) {
     start_distance = -1.0;
     target_speed = lsp_rbs;
     // Max spurt speed g + (s + b), the whole sum in f64 with one rounding.
-    double g = double(mathf_pow(lsp_guts * p_ls_guts_coef1(), p_ls_guts_pow())) * double(p_ls_guts_coef2());
-    double s = double(sqrt_rn32(p_ls_coef_sqrt() * lsp_speed)) * double(lsp_pdc) * double(p_add_speed_param_coef());
+    float gp = (h_timed_mod_mask(i) & (1u << uint(MOD_GUTS))) == 0u
+        ? h_precomp_ls_guts_add(i)
+        : mathf_pow(lsp_guts * p_ls_guts_coef1(), p_ls_guts_pow());
+    double g = double(gp) * double(p_ls_guts_coef2());
+    double s = double(sqrt_rn32_fast(p_ls_coef_sqrt() * lsp_speed)) * double(lsp_pdc) * double(p_add_speed_param_coef());
     double b = double(ls_base_add + lsp_bts) * double(p_base_target_speed_coef());
     float max_v = float(g + (s + b));
     float start_max = float(lsp_course_distance) - p_ls_distance_max_from_goal();
@@ -178,9 +185,13 @@ void update_last_spurt(uint i) {
     lsp_rbs = r_base_speed();
     ls_base_add = r_base_speed() * p_ls_base_target_speed_add_coef();
     ls_goal_buffer = p_ls_distance_goal_buffer();
+    lsp_guts_factor = lsp_phase < PHASE_END ? 1.0
+        : ((h_timed_mod_mask(i) & (1u << uint(MOD_GUTS))) == 0u
+            ? h_precomp_hp_guts(i)
+            : float(div_rn64_fast(double(p_hp_guts_coef()), double(sqrt_rn32_fast(lsp_guts * p_hp_guts_coef_sqrt()))) + 1.0lf));
     int result;
     float start, speed;
-    calc_last_spurt(result, start, speed);
+    calc_last_spurt(i, result, start, speed);
     int count = h_ls_calc_count(i) + 1;
     set_h_ls_calc_count(i, count);
     if (count <= 1) {
