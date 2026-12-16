@@ -13,7 +13,7 @@ use crate::sim::race::Race;
 use crate::sim::skill::ability::SkillAbilityAdditionalActivate;
 use crate::sim::skill::trigger::kind::SkillTriggerKind as K;
 use crate::sim::skill::trigger::window::{DistanceInit, calc_final_corner_distance};
-use crate::sim::skill::trigger::{NO_SENTINEL, SkillTrigger, SkillTriggerCollection, fixed_truth};
+use crate::sim::skill::trigger::{NO_SENTINEL, SkillTrigger, SkillTriggerCollection, corner_from, final_corner_from, fixed_truth};
 use crate::sim::skill::{SkillDetailRef, tag_ids, value};
 
 pub use crate::sim::skill::ability::ModifierHandle;
@@ -42,6 +42,23 @@ pub const PR_FLAG_LIVE: u32 = 2;
 /// survey use 181 to 370.
 pub const LIVE_SLOT_WORDS: usize = 512;
 
+const PSF_GENERAL: u32 = 1 << 8;
+const PSF_TIME_MINUS_ONE: u32 = 1 << 9;
+const PSF_SPECIFIC: u32 = 1 << 10;
+const PDF_TIME_INFINITE: u32 = 1 << 16;
+const PDF_STATIC_INFINITE: u32 = 1 << 17;
+const PDF_NOT_ACTIVATE_SKILL: u32 = 1 << 18;
+const PDF_OWN_COOL_DOWN: u32 = 1 << 19;
+const PDF_EMPTY_ABILITY: u32 = 1 << 20;
+const PAF_FIXED: u32 = 1 << 24;
+const PAF_DEBUFF: u32 = 1 << 25;
+const PAF_AA_TYPE: u32 = 1 << 28;
+
+fn field(x: i32, bits: u32, what: &str) -> u32 {
+    assert!(x >= 0 && (x as u32) < 1 << bits, "{what} {x} does not fit the GPU's {bits} bits");
+    x as u32
+}
+
 /// A race's skill program and skill state, and a name for each state word (empty from
 /// [`pack_skills_unlabeled`]).
 pub struct SkillPack {
@@ -58,6 +75,7 @@ struct B {
     live: bool,
     /// The race has a live skill (PR_FLAG_LIVE): observation words go in the state.
     live_layout: bool,
+    zero_pd: u32,
 }
 
 impl B {
@@ -144,11 +162,11 @@ fn asc<T>(arr: &[T], key: impl Fn(&T) -> (f32, f32)) -> Vec<(f32, f32)> {
     arr.iter().map(key).collect()
 }
 
-/// Kind code, static payload (p0, p1, p2) and state words after `is_activated`.
-fn kind_words(race: &Race, b: &mut B, kind: &K) -> (u32, [u32; 3], Vec<u32>) {
-    let n = [0u32; 3];
+/// Kind code, static payload (p0) and state words after `is_activated`.
+fn kind_words(race: &Race, b: &mut B, kind: &K) -> (u32, u32, Vec<u32>) {
+    let n = 0u32;
     let b32 = |x: bool| x as u32;
-    let (code, p, state): (u32, [u32; 3], Vec<u32>) = match kind {
+    let (code, p, state): (u32, u32, Vec<u32>) = match kind {
         K::Null => (K_NULL, n, vec![]),
         K::CourseCornerCount => (K_COURSE_CORNER_COUNT, n, vec![]),
         K::Grade => (K_GRADE, n, vec![]),
@@ -245,59 +263,55 @@ fn kind_words(race: &Race, b: &mut B, kind: &K) -> (u32, [u32; 3], Vec<u32>) {
         K::IsLastSpurt => (K_IS_LAST_SPURT, n, vec![]),
         K::LastSpurt => (K_LAST_SPURT, n, vec![]),
         K::Always => (K_ALWAYS, n, vec![]),
-        K::Latched(v) => (K_LATCHED, [*v as u32, 0, 0], vec![]),
-        K::ExistCharaId(e) => (K_EXIST_CHARA_ID, [b32(*e), 0, 0], vec![]),
+        K::Latched(v) => (K_LATCHED, *v as u32, vec![]),
+        K::ExistCharaId(e) => (K_EXIST_CHARA_ID, b32(*e), vec![]),
         K::Hp => (K_HP, n, vec![]),
         K::BashinDiffInfront => (K_BASHIN_DIFF_INFRONT, n, vec![]),
         K::BashinDiffBehind => (K_BASHIN_DIFF_BEHIND, n, vec![]),
-        K::DistanceDiffTopFloat(x) => (K_DISTANCE_DIFF_TOP_FLOAT, [f(*x), 0, 0], vec![]),
+        K::DistanceDiffTopFloat(x) => (K_DISTANCE_DIFF_TOP_FLOAT, f(*x), vec![]),
         K::RandomLot(ok) => (K_RANDOM_LOT, n, vec![b32(*ok)]),
         K::RandomLotOtherActivate { is_lot_ok, lot_interval, lot_interval_max } => {
-            (K_RANDOM_LOT_OTHER_ACTIVATE, [f(*lot_interval_max), 0, 0], vec![b32(*is_lot_ok), f(*lot_interval)])
+            (K_RANDOM_LOT_OTHER_ACTIVATE, f(*lot_interval_max), vec![b32(*is_lot_ok), f(*lot_interval)])
         }
         K::RaceAccumulateTimeRandom(s) => (K_RACE_ACCUMULATE_TIME_RANDOM, n, vec![*s as u32]),
-        K::OrderRateInContinue(t) => (K_ORDER_RATE_IN_CONTINUE, [*t as u32, 0, 0], vec![]),
-        K::OrderRateOutContinue(t) => (K_ORDER_RATE_OUT_CONTINUE, [*t as u32, 0, 0], vec![]),
+        K::OrderRateInContinue(t) => (K_ORDER_RATE_IN_CONTINUE, *t as u32, vec![]),
+        K::OrderRateOutContinue(t) => (K_ORDER_RATE_OUT_CONTINUE, *t as u32, vec![]),
         K::RunningStyleTemptationCount { style, is_check_only_opponent } => {
-            (K_RUNNING_STYLE_TEMPTATION_COUNT, [*style as u32, b32(*is_check_only_opponent), 0], vec![])
+            (K_RUNNING_STYLE_TEMPTATION_COUNT, field(*style, 8, "temptation style") | b32(*is_check_only_opponent) << 8, vec![])
         }
-        K::TemptationBehind { is_check_only_opponent } => (K_TEMPTATION_BEHIND, [b32(*is_check_only_opponent), 0, 0], vec![]),
-        K::TemptationInfront { is_check_only_opponent } => (K_TEMPTATION_INFRONT, [b32(*is_check_only_opponent), 0, 0], vec![]),
+        K::TemptationBehind { is_check_only_opponent } => (K_TEMPTATION_BEHIND, b32(*is_check_only_opponent), vec![]),
+        K::TemptationInfront { is_check_only_opponent } => (K_TEMPTATION_INFRONT, b32(*is_check_only_opponent), vec![]),
         K::HpEmptyOneTime { prev_hp, is_initialized } => (K_HP_EMPTY_ONE_TIME, n, vec![f(*prev_hp), b32(*is_initialized)]),
-        K::HorseViewerIdRemainDistance(hs) => {
-            (K_HORSE_VIEWER_ID_REMAIN_DISTANCE, [hs.iter().fold(0u32, |m, &h| m | 1 << h), 0, 0], vec![])
-        }
-        K::HorseBehindNearLaneTimeParamSet(p) => (K_HORSE_BEHIND_NEAR_LANE_TIME_PARAM_SET, [*p as u32, 0, 0], vec![]),
+        K::HorseViewerIdRemainDistance(hs) => (K_HORSE_VIEWER_ID_REMAIN_DISTANCE, hs.iter().fold(0u32, |m, &h| m | 1 << h), vec![]),
+        K::HorseBehindNearLaneTimeParamSet(p) => (K_HORSE_BEHIND_NEAR_LANE_TIME_PARAM_SET, *p as u32, vec![]),
         K::SameSkillHorseCount { same_skill_horse_count, is_initialized } => {
             (K_SAME_SKILL_HORSE_COUNT, n, vec![*same_skill_horse_count as u32, b32(*is_initialized)])
         }
-        K::UsedParticularSkillId(id) => (K_USED_PARTICULAR_SKILL_ID, [*id as u32, 0, 0], vec![]),
-        K::OtherCharacterActivateAdvantageSkill(t) => (K_OTHER_CHARACTER_ACTIVATE_ADVANTAGE_SKILL, [*t as u32, 0, 0], vec![]),
+        K::UsedParticularSkillId(id) => (K_USED_PARTICULAR_SKILL_ID, *id as u32, vec![]),
+        K::OtherCharacterActivateAdvantageSkill(t) => (K_OTHER_CHARACTER_ACTIVATE_ADVANTAGE_SKILL, *t as u32, vec![]),
         K::ActivateOtherSkillDetail(e) => (K_ACTIVATE_OTHER_SKILL_DETAIL, n, vec![b32(*e)]),
-        K::ActivateCountPhase(ps) => (K_ACTIVATE_COUNT_PHASE, [ps.iter().fold(0u32, |m, &p| m | 1 << p), 0, 0], vec![]),
+        K::ActivateCountPhase(ps) => (K_ACTIVATE_COUNT_PHASE, ps.iter().fold(0u32, |m, &p| m | 1 << p), vec![]),
         K::IsActivateAnySkill { prev_activate_skill_count, activate_this_skill_count } => {
             (K_IS_ACTIVATE_ANY_SKILL, n, vec![*prev_activate_skill_count as u32, *activate_this_skill_count as u32])
         }
         K::ActivateSkillTagGroup(tags) => {
-            let at = b.prog(tags.len() as u32);
+            let at = b.prog(tags.len() as u32 + 1);
+            b.pw(at, tags.len() as u32);
             for (k, &t) in tags.iter().enumerate() {
-                b.pw(at + k as u32, t as u32);
+                b.pw(at + 1 + k as u32, t as u32);
             }
-            (K_ACTIVATE_SKILL_TAG_GROUP, [at, tags.len() as u32, 0], vec![])
+            (K_ACTIVATE_SKILL_TAG_GROUP, at, vec![])
         }
         K::LastStraightOneTime(prev) => (K_LAST_STRAIGHT_ONE_TIME, n, vec![b32(*prev)]),
-        K::FinalCornerLaterHalf { is_initialized, is_exist_final_corner, distance_min, distance_max } => {
-            // What the first update computes (the course is fixed).
-            let p = match calc_final_corner_distance(race) {
-                Some((s, e)) => [1, f((e - s) * 0.5 + s), f(e)],
-                None => [0, 0, 0],
-            };
-            (K_FINAL_CORNER_LATER_HALF, p, vec![b32(*is_initialized), b32(*is_exist_final_corner), f(*distance_min), f(*distance_max)])
-        }
+        K::FinalCornerLaterHalf { is_initialized, is_exist_final_corner, distance_min, distance_max } => (
+            K_FINAL_CORNER_LATER_HALF,
+            b32(calc_final_corner_distance(race).is_some()),
+            vec![b32(*is_initialized), b32(*is_exist_final_corner), f(*distance_min), f(*distance_max)],
+        ),
         K::Distance(init, w) => {
             use DistanceInit::*;
             let retries = matches!(init, StraightRandom | WhileInStraightRandom | LastStraightRandom | CornerRandom | FinalCornerRandom);
-            (K_DISTANCE, [b32(retries), 0, 0], vec![f(w.distance_min), f(w.distance_max), b32(w.is_initialized), b32(w.has_distance)])
+            (K_DISTANCE, b32(retries), vec![f(w.distance_min), f(w.distance_max), b32(w.is_initialized), b32(w.has_distance)])
         }
         K::AllCornerRandom { distance_set_list, is_initialized } => {
             assert!(distance_set_list.len() <= 4);
@@ -339,15 +353,11 @@ fn pack_collection(race: &Race, owner: usize, b: &mut B, arena: &[SkillTrigger],
             st
         };
         let r = first + k * PT_WORDS;
-        b.pw(r + PT_KIND, code);
-        b.pw(r + PT_OP, t.op as u32);
+        let fixed = fixed_truth(race, owner, t).map_or(0, |v| if v { 1 } else { 2 });
+        b.pw(r + PT_META, field(code as i32, 8, "kind") | (t.op as u32) << 8 | fixed << 12 | (t.group as u32) << 16);
         b.pw(r + PT_RH, t.value_rh as u32);
-        b.pw(r + PT_GROUP, t.group as u32);
         b.pw(r + PT_STATE, st);
-        b.pw(r + PT_P0, p[0]);
-        b.pw(r + PT_P1, p[1]);
-        b.pw(r + PT_P2, p[2]);
-        b.pw(r + PT_FIXED, fixed_truth(race, owner, t).map_or(0, |v| if v { 1 } else { 2 }));
+        b.pw(r + PT_P0, p);
     }
     (first, len, 1 | (any_empty_group as u32) << 1 | (has_lot_other as u32) << 2)
 }
@@ -371,13 +381,16 @@ pub fn pack_skills_opts(race: &Race, labels: bool, allow_live: bool) -> SkillPac
 
 fn build(race: &Race, labels: bool, allow_live: bool) -> SkillPack {
     let live_layout = allow_live && (0..race.horses.len()).any(|i| live_skill(race, i).is_some());
-    let mut b = B { p: Vec::new(), s: Vec::new(), labels: labels.then(Vec::new), live: false, live_layout };
+    let mut b = B { p: Vec::new(), s: Vec::new(), labels: labels.then(Vec::new), live: false, live_layout, zero_pd: 0 };
     let n = race.horses.len();
     let sp = &race.data.param.Skill;
     b.prog(PR_WORDS);
+    b.zero_pd = b.prog(PD_WORDS);
+    b.p[(b.zero_pd + PD_STATE) as usize] = NO_STATE;
     let (grade, race_id, dirt) = race_master(race);
     let cs = &race.info.race_course_set;
     let hooked = race.input.horses.iter().any(|h| !h.observed_skills.is_empty() || !h.muted_skills.is_empty());
+    let (fc_mid, fc_end) = calc_final_corner_distance(race).map_or((0.0, 0.0), |(s, e)| ((e - s) * 0.5 + s, e));
     // Every skill's counters first, so that one read of the leading words of the state finds them in every lane.
     let mut counters = Vec::with_capacity(n);
     for i in 0..n {
@@ -407,6 +420,10 @@ fn build(race: &Race, labels: bool, allow_live: bool) -> SkillPack {
         (PR_SEASON, race.info.season as u32),
         (PR_TRACK_ID, cs.race_track_id as u32),
         (PR_FIELD_HORSE_NUM, race.field.horse_num as u32),
+        (PR_CORNER_FROM, f(corner_from(race))),
+        (PR_FINAL_CORNER_FROM, f(final_corner_from(race))),
+        (PR_FINAL_CORNER_MID, f(fc_mid)),
+        (PR_FINAL_CORNER_END, f(fc_end)),
     ] {
         b.p[k as usize] = v;
     }
@@ -465,12 +482,10 @@ fn build(race: &Race, labels: bool, allow_live: bool) -> SkillPack {
             (PH_CHARA_ID, hd.chara_id as u32),
             (PH_POST_NUMBER, hd.post_number as u32),
             (PH_POPULARITY, hd.popularity as u32),
-            (PH_FINAL_GRADE, hd.final_grade as u32),
             (PH_BASE_SPEED, f(rp.base_speed)),
             (PH_BASE_STAMINA, f(rp.base_stamina)),
             (PH_BASE_POW, f(rp.base_pow)),
             (PH_BASE_GUTS, f(rp.base_guts)),
-            (PH_BASE_WIZ, f(rp.base_wiz)),
             (PH_BASE_WIZ_SKILLS, f(crate::sim::physics::stats::base_wiz_for(h, crate::api::wiz_mechanic::SKILLS))),
             (PH_MOTIVATION, rp.motivation as u32),
             (PH_TEAM, team_at),
@@ -489,15 +504,21 @@ fn build(race: &Race, labels: bool, allow_live: bool) -> SkillPack {
             b.p[ph + at_field as usize] = at;
             b.p[ph + count_field as usize] = list.len() as u32;
             let names: Vec<String> = if b.labels.is_some() {
-                list.iter().map(|&s| format!("s{s} ({}) sleep_distance", sm.skills[s as usize].id)).collect()
+                list.iter().map(|&s| format!("s{s} ({}) sleep_distance", sm.skills[s as usize].id)).chain([format!("prio{priority} min_sleep_distance")]).collect()
             } else {
-                vec![String::new(); list.len()]
+                vec![String::new(); list.len() + 1]
             };
             let block = b.state(&hl, &names.iter().map(String::as_str).collect::<Vec<_>>());
+            let mut min = f32::INFINITY;
             for (k, &s) in list.iter().enumerate() {
+                let v = sleep_distance(race, &sm.skills[s as usize]);
                 sleep_at[s as usize] = block + k as u32;
-                b.s[(block + k as u32) as usize] = f(sleep_distance(race, &sm.skills[s as usize]));
+                b.s[(block + k as u32) as usize] = f(v);
+                if v < min {
+                    min = v;
+                }
             }
+            b.s[block as usize + list.len()] = f(min);
             b.p[ph + sleep_field as usize] = block;
         }
         let live = if b.live_layout { live_skill(race, i) } else { None };
@@ -591,12 +612,15 @@ fn pack_skill(race: &Race, b: &mut B, i: usize, s: usize, ps: u32, sleep: u32, c
     let specific = !tag_group1.is_empty() && tags.iter().any(|t| tag_group1.contains(t));
     let mut det_at = [0u32; 2];
     for (d, det) in base.details.iter().enumerate() {
+        let has_pre = matches!(det.pre_trigger, SkillTriggerCollection::Collection { .. });
+        let has_main = matches!(det.trigger, SkillTriggerCollection::Collection { .. });
+        if d != 0 && !det.is_use_skill_detail_cool_down_time && !has_pre && !has_main {
+            det_at[d] = b.zero_pd;
+            continue;
+        }
         let pd = b.prog(PD_WORDS);
         det_at[d] = pd;
         let dl = b.lab(format_args!("{sl} d{d}"));
-        let has_pre = matches!(det.pre_trigger, SkillTriggerCollection::Collection { .. });
-        let has_main = matches!(det.trigger, SkillTriggerCollection::Collection { .. });
-        let is_live = d == 0 || det.is_use_skill_detail_cool_down_time || has_pre || has_main;
         let need_full_ad = has_pre || det.is_use_skill_detail_cool_down_time || det.time.usage == 4;
         // The CPU's wakes, the sentinel as an index in the collection (NOW for an empty collection).
         let wake = |c: &SkillTriggerCollection| match *c {
@@ -606,9 +630,7 @@ fn pack_skill(race: &Race, b: &mut B, i: usize, s: usize, ps: u32, sleep: u32, c
             SkillTriggerCollection::Null => (i32::MIN, f32::NEG_INFINITY, NO_SENTINEL),
         };
         let (pre_wake, main_wake) = (wake(&det.pre_trigger), wake(&det.trigger));
-        let ad = if !is_live {
-            NO_STATE
-        } else if need_full_ad {
+        let ad = if need_full_ad {
             let ad = b.state(
                 &dl,
                 &[
@@ -680,16 +702,13 @@ fn pack_skill(race: &Race, b: &mut B, i: usize, s: usize, ps: u32, sleep: u32, c
             _ => vec![],
         };
         let (tt, ttn) = b.table(&time_table);
-        let abilities = if is_live { b.prog(det.abilities.len() as u32 * PA_WORDS) } else { 0 };
-        for (a, slot) in det.abilities.iter().enumerate() {
-            if !is_live {
-                break;
-            }
-            let pa = abilities + a as u32 * PA_WORDS;
-            let Some(ab) = slot else { continue };
+        let ability_count = det.abilities.iter().flatten().count() as u32;
+        let abilities = b.prog(ability_count * PA_WORDS);
+        for (k, (a, ab)) in det.abilities.iter().enumerate().filter_map(|(a, slot)| slot.as_ref().map(|ab| (a, ab))).enumerate() {
+            let pa = abilities + k as u32 * PA_WORDS;
             let al = b.lab(format_args!("{dl} a{a}"));
             let (aa_kind, aa_max, aa_count) = match ab.ability_additional_activate {
-                SkillAbilityAdditionalActivate::Null => (0, 0, 0),
+                SkillAbilityAdditionalActivate::Null => (0u32, 0, 0),
                 SkillAbilityAdditionalActivate::OrderUp { additional_activate_max_count, additional_activate_count } => {
                     (1, additional_activate_max_count, additional_activate_count)
                 }
@@ -730,62 +749,62 @@ fn pack_skill(race: &Race, b: &mut B, i: usize, s: usize, ps: u32, sleep: u32, c
             let c = &ab.ability_value_with_usage;
             let (fixed, is_fixed, table) = value_tables(race, i, c);
             let (vt, vtn) = b.table(&table);
+            let meta = field(ab.ability_type, 8, "ability type")
+                | field(c.usage, 8, "ability value usage") << 8
+                | field(ab.target.target_type, 8, "target type") << 16
+                | PAF_FIXED * is_fixed as u32
+                | PAF_DEBUFF * ab.target.is_debuff as u32
+                | aa_kind << 26
+                | PAF_AA_TYPE * (ab.additional_activate_type != 0) as u32;
             for (k, v) in [
-                (PA_PRESENT, 1),
-                (PA_TYPE, ab.ability_type as u32),
-                (PA_USAGE, c.usage as u32),
+                (PA_META, meta),
                 (PA_BASE, f(c.ability_value_base)),
                 (PA_FIXED_VALUE, f(fixed)),
-                (PA_IS_FIXED, is_fixed as u32),
                 (PA_TABLE, vt),
-                (PA_TABLE_COUNT, vtn),
-                (PA_TARGET_TYPE, ab.target.target_type as u32),
+                (PA_COUNTS, field(vtn as i32, 16, "ability value table size") | field(aa_max, 16, "additional activations") << 16),
                 (PA_TARGET_VALUE, ab.target.value_rh as u32),
-                (PA_TARGET_IS_DEBUFF, ab.target.is_debuff as u32),
-                (PA_AA_TYPE, ab.additional_activate_type as u32),
-                (PA_AA_KIND, aa_kind),
-                (PA_AA_MAX, aa_max as u32),
                 (PA_STATE, aa),
             ] {
                 b.pw(pa + k, v);
             }
             assert_eq!(ab.target.owner, i);
         }
+        let flags = pre_f
+            | main_f << 3
+            | field(t.usage, 8, "ability time usage") << 8
+            | PDF_TIME_INFINITE * det.is_time_infinite as u32
+            | PDF_STATIC_INFINITE * det.is_static_infinite as u32
+            | PDF_NOT_ACTIVATE_SKILL * det.is_not_activate_skill as u32
+            | PDF_OWN_COOL_DOWN * det.is_use_skill_detail_cool_down_time as u32
+            | PDF_EMPTY_ABILITY * (ability_count as usize != det.abilities.len()) as u32;
+        let counts = field(pre_n as i32, 8, "precondition terms")
+            | field(main_n as i32, 8, "condition terms") << 8
+            | field(ability_count as i32, 8, "abilities") << 16
+            | field(ttn as i32, 8, "ability time table size") << 24;
         for (k, v) in [
+            (PD_FLAGS, flags),
+            (PD_COUNTS, counts),
             (PD_DEFAULT_COOL_DOWN_TIME, f(det.default_cool_down_time)),
             (PD_DEFAULT_CD_STEPS, det.default_cd_steps),
-            (PD_TIME_USAGE, t.usage as u32),
             (PD_TIME_BASE, f(t.ability_time_base)),
-            (PD_TIME_RATE, f(t.ability_time_by_distance_rate)),
-            (PD_IS_TIME_INFINITE, det.is_time_infinite as u32),
-            (PD_IS_STATIC_INFINITE, det.is_static_infinite as u32),
-            (PD_HAS_ADD_ACT, det.abilities.iter().flatten().any(|a| !matches!(a.ability_additional_activate, SkillAbilityAdditionalActivate::Null)) as u32),
-            (PD_IS_NOT_ACTIVATE_SKILL, det.is_not_activate_skill as u32),
-            (PD_IS_USE_DETAIL_COOL_DOWN, det.is_use_skill_detail_cool_down_time as u32),
             (PD_PRE, pre),
-            (PD_PRE_COUNT, pre_n),
-            (PD_PRE_FLAGS, pre_f),
             (PD_MAIN, main),
-            (PD_MAIN_COUNT, main_n),
-            (PD_MAIN_FLAGS, main_f),
-            (PD_ABILITY_COUNT, if is_live { det.abilities.len() as u32 } else { 0 }),
             (PD_ABILITIES, abilities),
             (PD_TIME_TABLE, tt),
-            (PD_TIME_TABLE_COUNT, ttn),
             (PD_STATE, ad),
         ] {
             b.pw(pd + k, v);
         }
     }
+    let ps_meta = field(m.rarity, 8, "rarity")
+        | PSF_GENERAL * (m.is_general_skill == 1) as u32
+        | PSF_TIME_MINUS_ONE * (m.details[0].float_ability_time == -1) as u32
+        | PSF_SPECIFIC * specific as u32
+        | field(tags.len() as i32, 16, "tags") << 16;
     for (k, v) in [
         (PS_ID, base.id as u32),
-        (PS_PRIORITY, base.priority as u32),
-        (PS_RARITY, m.rarity as u32),
-        (PS_IS_GENERAL, m.is_general_skill as u32),
-        (PS_TIME_MINUS_ONE, (m.details[0].float_ability_time == -1) as u32),
-        (PS_IS_SPECIFIC, specific as u32),
+        (PS_META, ps_meta),
         (PS_TAGS, tags_at),
-        (PS_TAG_COUNT, tags.len() as u32),
         (PS_DETAIL0, det_at[0]),
         (PS_DETAIL1, det_at[1]),
         (PS_STATE, st),
