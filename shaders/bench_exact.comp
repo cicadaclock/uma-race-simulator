@@ -1,0 +1,57 @@
+#version 450
+// Tests branchless, zero-loop, zero-FP64 Markstein FMA exact div_rn32_fast & sqrt_rn32_fast on RX 7900 XT.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) restrict readonly buffer InA { float in_a[]; };
+layout(std430, binding = 1) restrict readonly buffer InB { float in_b[]; };
+layout(std430, binding = 2) restrict writeonly buffer OutDiv { uint out_div[]; };
+layout(std430, binding = 3) restrict writeonly buffer OutSqrt { uint out_sqrt[]; };
+
+layout(push_constant) uniform Push {
+    uint count;
+};
+
+// Branchless exact f32 division for normal finite inputs (|a|, |b|, |a/b| in normal range [2^-60, 2^60]).
+float div_rn32_fast(float a, float b) {
+    float inv_b = 1.0 / b;
+    float q0 = a * inv_b;
+    float r0 = fma(-q0, b, a);
+    float q = fma(r0, inv_b, q0);
+    float r = fma(-q, b, a);
+    uint u = floatBitsToUint(q);
+    // Direction of adjustment: if r and b have same sign, true quotient > q; else < q.
+    // For positive q (u < 0x80000000): increasing value means u + 1; for negative q: increasing value means u - 1.
+    bool inc_val = ((floatBitsToUint(r) ^ floatBitsToUint(b)) & 0x80000000u) == 0u;
+    bool q_neg = (u & 0x80000000u) != 0u;
+    uint u2 = (inc_val != q_neg) ? (u + 1u) : (u - 1u);
+    float q2 = uintBitsToFloat(u2);
+    float ra = abs(r);
+    float r2 = abs(fma(-q2, b, a));
+    bool pick2 = (r2 < ra) || (r2 == ra && (u2 & 1u) == 0u);
+    return pick2 ? q2 : q;
+}
+
+// Branchless exact f32 sqrt for normal positive finite inputs x in [2^-60, 2^60].
+float sqrt_rn32_fast(float x) {
+    float s0 = sqrt(x);
+    float r0 = fma(-s0, s0, x);
+    float s = fma(r0, 0.5 / s0, s0);
+    float r = fma(-s, s, x);
+    uint u = floatBitsToUint(s);
+    bool gt = r > 0.0;
+    uint u2 = gt ? (u + 1u) : (u - 1u);
+    float s2 = uintBitsToFloat(u2);
+    // Midpoint test: ((s + s2)/2)^2 = s*s2 + (0.5*ulp)^2. No f32 lies in (s*s2, ((s+s2)/2)^2].
+    float rm = fma(-s, s2, x);
+    bool pick2 = gt ? (rm > 0.0) : (rm < 0.0);
+    return pick2 ? s2 : s;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= count) return;
+    float a = in_a[i];
+    float b = in_b[i];
+    out_div[i] = floatBitsToUint(div_rn32_fast(a, b));
+    out_sqrt[i] = floatBitsToUint(sqrt_rn32_fast(abs(a)));
+}

@@ -6,5 +6,8 @@ pub mod data;
 pub mod replay;
 pub mod rng;
 pub mod sim;
+pub mod synth;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 
 pub use api::*;

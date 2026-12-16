@@ -35,6 +35,7 @@ pub mod defs;
 pub mod field;
 pub mod horse;
 pub mod physics;
+pub mod positioning;
 pub mod race;
 pub mod record;
 pub mod skill;

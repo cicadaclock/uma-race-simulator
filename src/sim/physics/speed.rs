@@ -92,6 +92,8 @@ pub struct BaseSpeedInfo {
 pub struct BaseTargetSpeeds {
     pub section_change_distance: f32,
     pub sections: Vec<BaseSpeedInfo>,
+    /// Exact smallest f32 `d` such that `f64_to_i32(d as f64 / section_change_distance as f64) >= k`.
+    pub sec_thresh: [f32; 24],
     pub race_base_speed: f32,
     pub is_initialized: bool,
 }
@@ -99,9 +101,30 @@ pub struct BaseTargetSpeeds {
 impl BaseTargetSpeeds {
     /// An empty calculator (no RNG); until initialised every lookup returns the race base speed.
     pub fn new(race: &Race) -> BaseTargetSpeeds {
+        let scd = race.info.course_section_distance;
+        let mut sec_thresh = [0.0f32; 24];
+        if scd > 0.0 {
+            for k in 1..24 {
+                let ki = k as i32;
+                let mut d = (k as f64 * scd as f64) as f32;
+                while d > 0.0 && f64_to_i32(d as f64 / scd as f64) >= ki {
+                    let prev = f32::from_bits(d.to_bits() - 1);
+                    if f64_to_i32(prev as f64 / scd as f64) >= ki {
+                        d = prev;
+                    } else {
+                        break;
+                    }
+                }
+                while f64_to_i32(d as f64 / scd as f64) < ki {
+                    d = f32::from_bits(d.to_bits() + 1);
+                }
+                sec_thresh[k] = d;
+            }
+        }
         BaseTargetSpeeds {
-            section_change_distance: race.info.course_section_distance,
+            section_change_distance: scd,
             sections: vec![BaseSpeedInfo::default(); 24],
+            sec_thresh,
             race_base_speed: race.info.base_speed,
             is_initialized: false,
         }
@@ -160,10 +183,24 @@ fn base_target_speed_at(c: &BaseTargetSpeeds, distance: f32) -> f32 {
     if !c.is_initialized {
         return c.race_base_speed;
     }
-    // The quotient is truncated from f64, without rounding it to f32 first.
-    let k = f64_to_i32(distance as f64 / c.section_change_distance as f64);
-    let k = if k < 0 { 0 } else { k.min(c.sections.len() as i32 - 1) };
-    let info = &c.sections[k as usize];
+    let k = if distance >= 0.0 && c.section_change_distance > 0.0 && c.sections.len() == 24 {
+        // Exact binary search over precomputed f32 thresholds — bit-identical to f64_to_i32(d / scd), zero f64 div.
+        let mut lo = 0usize;
+        let mut hi = 24usize;
+        while lo + 1 < hi {
+            let mid = (lo + hi) >> 1;
+            if distance >= c.sec_thresh[mid] {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    } else {
+        let k = f64_to_i32(distance as f64 / c.section_change_distance as f64);
+        (if k < 0 { 0 } else { k.min(c.sections.len() as i32 - 1) }) as usize
+    };
+    let info = &c.sections[k];
     info.base_target_speed_random + info.base_target_speed
 }
 

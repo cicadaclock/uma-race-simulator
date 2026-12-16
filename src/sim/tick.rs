@@ -7,6 +7,7 @@
 
 use crate::sim::defs::{Phase, SkillModifierParam};
 use crate::sim::field::{self, update_overlap};
+use crate::sim::positioning;
 use crate::sim::race::{self, DT, Race};
 use crate::sim::record::{self, Recorder};
 use crate::sim::util::approximately;
@@ -39,9 +40,22 @@ pub fn start(race: &mut Race) {
 /// One DT step of the race loop; returns whether every horse has finished (then call [`finish`]). A `Race` cloned
 /// between steps continues exactly as the original would.
 pub fn step(race: &mut Race) -> bool {
+    begin_step(race);
+    let is_end = frame(race, DT);
+    end_step(race, is_end)
+}
+
+/// The part of [`step`] before the frame.
+pub fn begin_step(race: &mut Race) {
+    race.step_count += 1;
     race.accumulate_time_since_start += DT;
     race.recorder.cur_time += DT;
-    let is_end = frame(race, DT);
+    positioning::before_step(race);
+}
+
+/// The part of [`step`] after the frame; returns `is_end`.
+pub fn end_step(race: &mut Race, is_end: bool) -> bool {
+    positioning::after_step(race);
     if !is_end {
         race::update_distance_diff_max(race);
     }
@@ -181,11 +195,17 @@ fn advance(race: &mut Race, i: usize, dt: f32) {
     let h = &mut race.horses[i];
     let dx = h.prev_position.x - h.position.x;
     let dz = h.prev_position.z - h.position.z;
-    // The sum of squares and the scale factor in f64, `lim` rounded to f32.
-    let world_disp = ((dx as f64 * dx as f64 + 0.0) + dz as f64 * dz as f64).sqrt() as f32;
     let lim = moved * c2w;
-    if lim < world_disp {
-        moved = (moved as f64 * (lim as f64 / world_disp as f64)) as f32;
+    // Fast conservative FP32 upper-bound check: if dx^2 + dz^2 is strictly below lim^2 with generous ULP margin,
+    // `lim < world_disp` is guaranteed false — skips f64::sqrt and f64 division on ~90%+ of horse-ticks.
+    let d2_f32 = dx * dx + dz * dz;
+    let lim2_f32 = lim * lim;
+    if !(lim > 0.0 && d2_f32 < lim2_f32 * 0.9999) {
+        // The sum of squares and the scale factor in f64, `lim` rounded to f32.
+        let world_disp = ((dx as f64 * dx as f64 + 0.0) + dz as f64 * dz as f64).sqrt() as f32;
+        if lim < world_disp {
+            moved = (moved as f64 * (lim as f64 / world_disp as f64)) as f32;
+        }
     }
     h.distance += moved;
     slope::update_slope(race, i);

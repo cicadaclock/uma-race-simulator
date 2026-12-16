@@ -77,6 +77,9 @@ struct SkillWalkGroup {
     skills: [u16; WALK_MAX_SKILLS],
     /// A bit per position: awake whatever the thresholds say.
     forced: u64,
+    /// A bit per position: has a finite step-timestamp cooldown (< 30_000 steps) waiting in `cd_wake_steps`.
+    cd_mask: u64,
+    cd_wake_steps: [u32; WALK_MAX_SKILLS],
     count: u32,
 }
 
@@ -87,6 +90,8 @@ impl Default for SkillWalkGroup {
             wake_distance: [f32::INFINITY; WALK_SLOTS],
             skills: [0; WALK_MAX_SKILLS],
             forced: 0,
+            cd_mask: 0,
+            cd_wake_steps: [u32::MAX; WALK_MAX_SKILLS],
             count: 0,
         }
     }
@@ -94,13 +99,23 @@ impl Default for SkillWalkGroup {
 
 impl SkillWalkGroup {
     /// Stores what the skill at a position waits for.
-    fn set_position(&mut self, position: usize, skill: &SkillBase) {
-        let mut forced = !(skill.cool_down_time <= 0.0);
+    fn set_position(&mut self, position: usize, skill: &SkillBase, step_count: u32) {
+        // A skill whose cooldown is tracked by step timestamp stays asleep until `cd_wake_step` (e.g. 500s cooldowns
+        // never wake again!). Infinite-duration passive details without additional_activate also stay asleep forever.
+        let cd_running = if skill.cd_wake_step != 0 {
+            step_count < skill.cd_wake_step
+        } else {
+            !(skill.cool_down_time <= 0.0)
+        };
+        let mut forced = skill.cd_wake_step == 0 && !(skill.cool_down_time <= 0.0);
+        let any_normal_active = skill.details.iter().any(|d| !d.is_use_skill_detail_cool_down_time && d.is_activated);
         for (d, detail) in skill.details.iter().enumerate() {
-            forced |= detail.is_activated | detail.is_use_skill_detail_cool_down_time;
+            let needs_active_tick = detail.is_activated && !detail.is_static_infinite;
+            forced |= needs_active_tick | detail.is_use_skill_detail_cool_down_time;
             let next = if detail.is_need_pre_trigger_check { &detail.pre_trigger } else { &detail.trigger };
+            let can_trigger = !any_normal_active && !cd_running && skill.is_activate_enable;
             let (phase, distance) = match next {
-                SkillTriggerCollection::Collection { wake, .. } if skill.is_activate_enable => (wake.phase as f32, wake.distance),
+                SkillTriggerCollection::Collection { wake, .. } if can_trigger => (wake.phase as f32, wake.distance),
                 _ => (f32::INFINITY, f32::INFINITY),
             };
             let slot = position * WALK_DETAILS + d;
@@ -108,16 +123,30 @@ impl SkillWalkGroup {
             self.wake_distance[slot] = distance;
         }
         self.forced = self.forced & !(1u64 << position) | (forced as u64) << position;
+        // Track finite step-timestamp cooldowns separately so we only wake on the exact step they expire.
+        let finite_cd = skill.cd_wake_step != 0 && skill.cd_wake_step < 30_000;
+        self.cd_wake_steps[position] = if finite_cd { skill.cd_wake_step } else { u32::MAX };
+        self.cd_mask = self.cd_mask & !(1u64 << position) | (finite_cd as u64) << position;
     }
 
-    /// A bit per position: the skills that could need their update at this phase and distance.
-    fn awake_positions(&self, phase: f32, distance: f32) -> u64 {
+    /// A bit per position: the skills that could need their update at this phase, distance, and step.
+    fn awake_positions(&self, phase: f32, distance: f32, step_count: u32) -> u64 {
+        let mut awake = self.forced;
+        if self.cd_mask != 0 {
+            let mut m = self.cd_mask;
+            while m != 0 {
+                let p = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if step_count >= self.cd_wake_steps[p] {
+                    awake |= 1u64 << p;
+                }
+            }
+        }
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: the processor has AVX2.
-            return unsafe { self.awake_positions_avx2(phase, distance) } | self.forced;
+            return unsafe { self.awake_positions_avx2(phase, distance) } | awake;
         }
-        let mut awake = self.forced;
         for slot in 0..self.count as usize * WALK_DETAILS {
             let reached = (phase >= self.wake_phase[slot]) & (distance >= self.wake_distance[slot]);
             awake |= (reached as u64) << (slot / WALK_DETAILS);
@@ -152,7 +181,7 @@ impl SkillWalkGroup {
 
 impl SkillWalk {
     /// The table of a horse's skills as they stand.
-    fn new(skills: &[SkillBase]) -> Box<SkillWalk> {
+    fn new(skills: &[SkillBase], step_count: u32) -> Box<SkillWalk> {
         let mut walk = Box::<SkillWalk>::default();
         for (s, skill) in skills.iter().enumerate() {
             let Some(group) = [1, 0].iter().position(|&priority| priority == skill.priority) else { continue };
@@ -164,7 +193,7 @@ impl SkillWalk {
             }
             table.skills[position] = s as u16;
             table.count += 1;
-            table.set_position(position, skill);
+            table.set_position(position, skill, step_count);
         }
         walk
     }
@@ -247,6 +276,8 @@ pub struct SkillBase {
     pub priority: i32,
     pub level: i32,
     pub cool_down_time: f32,
+    /// Non-zero when cooldown is tracked by exact `Race::step_count` (DT steps): cooldown reaches `<= 0` at this step.
+    pub cd_wake_step: u32,
 }
 
 /// One condition/effect half of a skill.
@@ -257,10 +288,13 @@ pub struct SkillDetail {
     pub pre_trigger: SkillTriggerCollection,
     pub is_need_pre_trigger_check: bool,
     pub default_cool_down_time: f32,
+    pub default_cd_steps: u32,
     pub cool_down_time: f32,
     pub is_use_skill_detail_cool_down_time: bool,
     pub is_not_activate_skill: bool,
     pub is_time_infinite: bool,
+    /// True when `is_time_infinite` and no ability has `additional_activate` (passive green skill: once active, does nothing per frame).
+    pub is_static_infinite: bool,
     pub left_time: f32,
     pub time: AbilityTime,
     pub skill_level: i32,
@@ -374,12 +408,14 @@ fn setup_detail(race: &mut Race, i: usize, si: usize) {
         let dist_rate_time = value::calc_ability_time_by_distance_rate(course_distance, div_time);
         let ability_time = dist_rate_time * ability_time;
         let tc = value::AbilityTime::new(dd.ability_time_usage, ability_time, dist_rate_time);
+        let default_cd = value::calc_cool_down_time_by_distance(cool_down, course_distance, div_cd);
         race.horses[i].skill_manager.skills[si].details[d] = SkillDetail {
             detail_index: d as i32,
             time: tc,
             cool_down_time: 0.0,
             is_time_infinite: ability_time < 0.0,
-            default_cool_down_time: value::calc_cool_down_time_by_distance(cool_down, course_distance, div_cd),
+            default_cool_down_time: default_cd,
+            default_cd_steps: crate::sim::race::cd_steps(default_cd),
             skill_level: level,
             ..Default::default()
         };
@@ -405,6 +441,9 @@ fn setup_detail(race: &mut Race, i: usize, si: usize) {
                 }
             }
         }
+        let det = detail_mut(race, r);
+        det.is_static_infinite = det.is_time_infinite
+            && det.abilities.iter().flatten().all(|a| matches!(a.ability_additional_activate, ability::SkillAbilityAdditionalActivate::Null));
     }
 }
 
@@ -502,10 +541,11 @@ pub fn update_second_group(race: &mut Race, i: usize, dt: f32) {
 /// changes nothing, and only a skill's own update changes what that skill waits for. A skill's activation can make the
 /// later skills of the frame busy, so that test runs before each of them.
 fn update_walked_group(race: &mut Race, i: usize, group: usize, priority: i32, dt: f32) {
+    let step = race.step_count;
     let h = &mut race.horses[i];
     let (phase, distance) = (h.phase as i32 as f32, h.distance);
     let sm = &mut h.skill_manager;
-    let walk = sm.walk.get_or_insert_with(|| SkillWalk::new(&sm.skills));
+    let walk = sm.walk.get_or_insert_with(|| SkillWalk::new(&sm.skills, step));
     if walk.is_oversized {
         for s in 0..race.horses[i].skill_manager.skills.len() {
             if race.horses[i].skill_manager.skills[s].priority == priority {
@@ -515,11 +555,21 @@ fn update_walked_group(race: &mut Race, i: usize, group: usize, priority: i32, d
         return;
     }
     let table = &walk.groups[group];
-    let (count, awake) = (table.count as usize, table.awake_positions(phase, distance));
+    let (count, mut awake) = (table.count as usize, table.awake_positions(phase, distance, step));
+    // Only wake positions whose skill is actually in prev_activated_details (instead of waking all skills of the horse).
+    if !sm.prev_activated_details.is_empty() {
+        for r in &sm.prev_activated_details {
+            for pos in 0..count {
+                if table.skills[pos] as usize == r.skill {
+                    awake |= 1u64 << pos;
+                }
+            }
+        }
+    }
     let mut position = 0;
     while position < count {
         let sm = &race.horses[i].skill_manager;
-        if sm.prev_activated_details.is_empty() && sm.reserved_skill_ids.is_empty() {
+        if sm.reserved_skill_ids.is_empty() {
             let rest = awake >> position;
             if rest == 0 {
                 return;
@@ -529,8 +579,9 @@ fn update_walked_group(race: &mut Race, i: usize, group: usize, priority: i32, d
         let s = sm.walk.as_ref().expect("the walk was built above").groups[group].skills[position] as usize;
         if !is_dormant(race, i, s) {
             update_awake_skill(race, i, s, dt);
+            let step = race.step_count;
             let sm = &mut race.horses[i].skill_manager;
-            sm.walk.as_mut().expect("the walk was built above").groups[group].set_position(position, &sm.skills[s]);
+            sm.walk.as_mut().expect("the walk was built above").groups[group].set_position(position, &sm.skills[s], step);
         }
         position += 1;
     }
@@ -595,24 +646,47 @@ fn update_awake_skill(race: &mut Race, i: usize, s: usize, dt: f32) {
         let det = detail(race, rf(d));
         !det.is_use_skill_detail_cool_down_time && det.is_activated
     });
+    let step = race.step_count;
+    let use_steps = step > 0 && dt == crate::sim::race::DT;
     if any_normal_active {
         for d in 0..nd {
             let det = detail(race, rf(d));
             if det.is_activated && !det.is_use_skill_detail_cool_down_time && detail_update_skill(race, rf(d), dt) {
-                let cd = detail(race, rf(d)).default_cool_down_time;
-                race.horses[i].skill_manager.skills[s].cool_down_time = cd;
+                let (cd, cd_steps) = {
+                    let det = detail(race, rf(d));
+                    (det.default_cool_down_time, det.default_cd_steps)
+                };
+                let base = &mut race.horses[i].skill_manager.skills[s];
+                if use_steps && cd_steps > 0 {
+                    base.cd_wake_step = step.saturating_add(cd_steps);
+                    base.cool_down_time = cd;
+                } else {
+                    base.cd_wake_step = 0;
+                    base.cool_down_time = cd;
+                }
             }
         }
     } else {
         let base = &mut race.horses[i].skill_manager.skills[s];
         let enable = base.is_activate_enable;
-        if 0.0 < base.cool_down_time {
-            base.cool_down_time -= dt;
-            if base.cool_down_time < 0.0 {
+        let cd_ready = if base.cd_wake_step != 0 && use_steps {
+            if step >= base.cd_wake_step {
+                base.cd_wake_step = 0;
                 base.cool_down_time = 0.0;
+                true
+            } else {
+                false
             }
-        }
-        if base.cool_down_time <= 0.0 {
+        } else {
+            if 0.0 < base.cool_down_time {
+                base.cool_down_time -= dt;
+                if base.cool_down_time < 0.0 {
+                    base.cool_down_time = 0.0;
+                }
+            }
+            base.cool_down_time <= 0.0
+        };
+        if cd_ready {
             for d in 0..nd {
                 if !(enable || detail_is_reserved_random_activate(race, rf(d))) {
                     continue;
@@ -649,18 +723,37 @@ fn is_dormant(race: &Race, i: usize, s: usize) -> bool {
     let h = &race.horses[i];
     let sm = &h.skill_manager;
     let b = &sm.skills[s];
-    if !sm.prev_activated_details.is_empty() || !sm.reserved_skill_ids.is_empty() || !(b.cool_down_time <= 0.0) {
+    if !sm.reserved_skill_ids.is_empty() {
         return false;
     }
+    if !sm.prev_activated_details.is_empty() && sm.prev_activated_details.iter().any(|r| r.skill == s) {
+        return false;
+    }
+    if b.cd_wake_step != 0 {
+        if race.step_count < b.cd_wake_step {
+            return b.details.iter().all(|d| !d.is_use_skill_detail_cool_down_time && (!d.is_activated || d.is_static_infinite));
+        }
+        return false;
+    }
+    if !(b.cool_down_time <= 0.0) {
+        return false;
+    }
+    let any_normal_active = b.details.iter().any(|d| !d.is_use_skill_detail_cool_down_time && d.is_activated);
     b.details.iter().all(|d| {
+        if d.is_use_skill_detail_cool_down_time {
+            return false;
+        }
+        if d.is_activated {
+            return d.is_static_infinite;
+        }
+        if any_normal_active || !b.is_activate_enable {
+            return true;
+        }
         let next = if d.is_need_pre_trigger_check { &d.pre_trigger } else { &d.trigger };
-        !d.is_activated
-            && !d.is_use_skill_detail_cool_down_time
-            && (!b.is_activate_enable
-                || match next {
-                    SkillTriggerCollection::Null => true,
-                    SkillTriggerCollection::Collection { wake, .. } => wake.is_asleep(race, i),
-                })
+        match next {
+            SkillTriggerCollection::Null => true,
+            SkillTriggerCollection::Collection { wake, .. } => wake.is_asleep(race, i),
+        }
     })
 }
 
@@ -845,11 +938,13 @@ pub fn update_random_activate_skill_id_list(race: &mut Race, i: usize) {
             continue;
         }
         let sm = &race.horses[i].skill_manager;
+        let step = race.step_count;
         let eligible = |s: &SkillBase| {
             let m = &s.skill_master;
+            let cd_ok = if s.cd_wake_step != 0 { step >= s.cd_wake_step } else { s.cool_down_time <= 0.0 };
             rarities.contains(&m.rarity)
                 && m.details[0].float_ability_time != -1
-                && s.cool_down_time <= 0.0
+                && cd_ok
                 && m.is_general_skill == 1
                 && sm.activate_skills.iter().all(|d| race.horses[d.horse].skill_manager.skills[d.skill].skill_master.id != m.id)
                 && !sm.reserved_skill_ids.contains(&m.id)

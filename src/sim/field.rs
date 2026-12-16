@@ -163,13 +163,47 @@ pub fn recalc_params(race: &mut Race) {
     }
 }
 
+/// Cached `intro_sort` permutation of `0..n` when all comparisons return 0 (all horses have `lane_distance < 1.0`).
+/// Stored inline (no heap allocations) so it is safe when called inside an `arena::open_scope()`.
+fn all_zero_perm(n: usize) -> &'static [u8] {
+    static PERMS: std::sync::OnceLock<[[u8; 32]; 33]> = std::sync::OnceLock::new();
+    let perms = PERMS.get_or_init(|| {
+        let mut table = [[0u8; 32]; 33];
+        for len in 0..=32 {
+            for k in 0..len {
+                table[len][k] = k as u8;
+            }
+            intro_sort(&mut table[len][..len], |_, _| 0);
+        }
+        table
+    });
+    &perms[n][..n]
+}
+
 /// Pushes overlapping horses apart: walking outwards by lane, a horse within 0.4 m and one lane step of the
 /// previous one moves to just outside it.
 pub fn update_overlap(race: &mut Race) {
     // The comparator truncates lanes, so ties are common and the IntroSort permutation matters.
+    let n = race.horses.len();
+    let all_zero = n <= 32 && race.horses.iter().all(|h| f32_to_i32(h.lane_distance) == 0);
+    if all_zero {
+        let sorted = all_zero_perm(n);
+        lane::set_force_check_next_lane_one_time(race, sorted[0] as usize, false);
+        for k in 1..n {
+            let (prev, cur) = (sorted[k - 1] as usize, sorted[k] as usize);
+            let d = (race.horses[cur].distance - race.horses[prev].distance).abs();
+            let l = (race.horses[cur].lane_distance - race.horses[prev].lane_distance).abs();
+            // NaN counts as overlap.
+            if !(d >= 0.4) && !(l >= 0.022222223) {
+                race.horses[cur].lane_distance = race.horses[prev].lane_distance + 0.022222223;
+                lane::set_force_check_next_lane_one_time(race, cur, true);
+            }
+        }
+        return;
+    }
     let mut sorted = std::mem::take(&mut race.field.sorted_by_lane_buf);
     sorted.clear();
-    sorted.extend(0..race.horses.len());
+    sorted.extend(0..n);
     intro_sort(&mut sorted, |&a, &b| {
         let (la, lb) = (f32_to_i32(race.horses[a].lane_distance), f32_to_i32(race.horses[b].lane_distance));
         la.wrapping_sub(lb).wrapping_mul(10000)
@@ -257,6 +291,25 @@ pub fn update_last_order_time(race: &mut Race, dt: f32) {
 
 /// Re-sorts each style's horses by current order (in place, persistent) and caches the first and last.
 pub fn update_running_style_first_and_last_order_horses(race: &mut Race) {
+    // When standings are populated (every frame after init), `horse_array_by_order` already visits every horse in
+    // strictly ascending `cur_order` (no ties), avoiding 4 intro_sorts per frame.
+    if race.field.standings.horse_array_by_order.len() == race.horses.len() && !race.horses.is_empty() {
+        for s in 1..5 {
+            race.field.same_running_style_horses[s].clear();
+        }
+        for c in &race.field.standings.horse_array_by_order {
+            let s = race.horses[c.horse].horse_data.running_style as usize;
+            if (1..5).contains(&s) {
+                race.field.same_running_style_horses[s].push(c.horse);
+            }
+        }
+        for s in 1..5 {
+            let horses = &race.field.same_running_style_horses[s];
+            race.field.running_style_top_order_horses[s] = horses.first().copied();
+            race.field.running_style_last_order_horses[s] = horses.last().copied();
+        }
+        return;
+    }
     for s in 1..5 {
         let mut horses = std::mem::take(&mut race.field.same_running_style_horses[s]);
         intro_sort(&mut horses, |&a, &b| race.horses[a].cur_order.wrapping_sub(race.horses[b].cur_order));
