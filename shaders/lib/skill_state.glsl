@@ -26,20 +26,22 @@ uint sk_state_words;  // this race's state size
 // a gpu_fault (FAULT_SKILLS) at its end: no store in the accessors, so the compiler may issue their reads together.
 bool skills_out_of_range = false;
 
-uint S(uint w) {
-    bool bad = w >= sk_state_words;
-    skills_out_of_range = skills_out_of_range || bad;
-    return bad ? 0u : sks[(bad ? 0u : w) * st_lanes + st_lane];
-}
 // gpu::skills::LIVE_TAG, NO_LIVE_SKILL, PR_FLAG_LIVE
 const uint LIVE_TAG = 0x80000000u, NO_LIVE_SKILL = 0xffffffffu, PR_FLAG_LIVE = 2u;
 // Kernels for lanes that may hold a live skill (gpu::run::Runner::with_options). Without it the live paths fold away:
 // a program read that can return a lane's word makes every program read vary by lane to the compiler, and the skill
 // kernels lose their uniform branches (40 % on skills_second).
 layout(constant_id = 2) const bool UMA_LIVE_SLOTS = false;
+
+uint S(uint w) {
+    bool bad = w >= sk_state_words;
+    skills_out_of_range = skills_out_of_range || bad;
+    return bad ? 0u : sks[(bad ? 0u : w) * st_lanes + st_lane];
+}
 // A program word; at a LIVE_TAG offset, a word of the lane's state, where a live skill's records are.
 uint P(uint w) {
-    if (UMA_LIVE_SLOTS && (w & LIVE_TAG) != 0u) return S(w & ~LIVE_TAG);
+    if (!UMA_LIVE_SLOTS) return skp[sk_base + w];
+    if ((w & LIVE_TAG) != 0u) return S(w & ~LIVE_TAG);
     uint i = sk_base + w;
     bool bad = i >= uint(skp.length());
     skills_out_of_range = skills_out_of_range || bad;

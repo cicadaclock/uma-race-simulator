@@ -266,37 +266,40 @@ bool collection_update(uint owner, uint s, uint first, uint count, uint flags, u
     if (count > 0u && !group_failed) any = true;
     // The new wake: trigger::collection_wake (each group's latest threshold, the earliest group's), with the first
     // failed term as the sentinel when there is one group; now if a term is impure or the collection can be true.
-    bool pure = true;
-    int wp = I32_MAX, gp = I32_MIN;
-    float wd = F32_INF, gd = -F32_INF;
-    for (uint k = 0u; k < count; k++) {
-        uint pt = first + k * PT_WORDS;
-        if (k > 0u && pt_group(pt) != pt_group(pt - PT_WORDS)) {
-            wp = min(wp, gp);
-            wd = rmin(wd, gd);
-            gp = I32_MIN;
-            gd = -F32_INF;
-        }
-        int tp;
-        float td;
-        if (!term_wake(owner, pt, P(pt + PT_STATE), tp, td)) {
-            pure = false;
-            break;
-        }
-        gp = max(gp, tp);
-        gd = rmax(gd, td);
-    }
-    if (count > 0u) {
-        wp = min(wp, gp);
-        wd = rmin(wd, gd);
-    }
+    int wp = I32_MIN;
+    float wd = -F32_INF;
     uint ns = NO_SENTINEL;
-    if (pure && !(any || any_empty || lot_other)) {
-        bool one_group = count == 0u || pt_group(first) == pt_group(first + (count - 1u) * PT_WORDS);
-        if (first_failed >= 0 && one_group) ns = uint(first_failed);
-    } else {
-        wp = I32_MIN;
-        wd = -F32_INF;
+    if (!(any || any_empty || lot_other)) {
+        bool pure = true;
+        int w_p = I32_MAX, gp = I32_MIN;
+        float w_d = F32_INF, gd = -F32_INF;
+        for (uint k = 0u; k < count; k++) {
+            uint pt = first + k * PT_WORDS;
+            if (k > 0u && pt_group(pt) != pt_group(pt - PT_WORDS)) {
+                w_p = min(w_p, gp);
+                w_d = rmin(w_d, gd);
+                gp = I32_MIN;
+                gd = -F32_INF;
+            }
+            int tp;
+            float td;
+            if (!term_wake(owner, pt, P(pt + PT_STATE), tp, td)) {
+                pure = false;
+                break;
+            }
+            gp = max(gp, tp);
+            gd = rmax(gd, td);
+        }
+        if (pure) {
+            if (count > 0u) {
+                w_p = min(w_p, gp);
+                w_d = rmin(w_d, gd);
+            }
+            wp = w_p;
+            wd = w_d;
+            bool one_group = count == 0u || pt_group(first) == pt_group(first + (count - 1u) * PT_WORDS);
+            if (first_failed >= 0 && one_group) ns = uint(first_failed);
+        }
     }
     if (wp != (known ? kwp : Si(wake)) || floatBitsToUint(wd) != (known ? floatBitsToUint(kwd) : S(wake + 1u))) {
         Sseti(wake, wp);
@@ -814,8 +817,6 @@ bool detail_update_trigger_and_activate(uint owner, uint s, uint d, float dt, bo
         uint count = (counts >> (pre ? 0u : 8u)) & 0xffu;
         uint flags = (dflags >> (pre ? 0u : 3u)) & 7u;
         uint wake = a + (pre ? AD_PRE_WAKE_PHASE : AD_MAIN_WAKE_PHASE);
-        // The wake read is the next collection's: the precondition's while it is pending. After a precondition has
-        // been updated the condition's is read again.
         bool known = fresh && pre == need_pre;
         if (!collection_update(owner, s, first, count, flags, wake, dt, reserved, known, kwp, kwd, phase, distance, dirty)) return false;
         if (pre) {
@@ -1089,12 +1090,12 @@ void skills_update_group(uint owner, int priority, float dt) {
     uint in_prev = 0u;
     for (uint k = 0u; k < prev_count; k++) in_prev |= 1u << min(list_get(prev, k) / 2u, 31u);
     bool refreshed = false;
-    for (uint k0 = 0u; k0 < n; k0 += 32u) {
+    for (uint k0 = 0u; k0 < n; k0 += 16u) {
         uint asleep = 0u;
-        [[unroll]] for (uint j = 0u; j < 32u; j++) {
+        [[unroll]] for (uint j = 0u; j < 16u; j++) {
             if (k0 + j < n && distance < Sf(sleep + k0 + j)) asleep |= 1u << j;
         }
-        uint m = min(32u, n - k0);
+        uint m = min(16u, n - k0);
         for (uint j = 0u; j < m; j++) {
             uint s = P(list + k0 + j);
 #if defined(SKILLS_PROBE) && SKILLS_PROBE == 1
@@ -1111,7 +1112,6 @@ void skills_update_group(uint owner, int priority, float dt) {
             probe_count++;
             continue;
 #endif
-            // An observed skill draws from its own generator while it updates.
             rng_stream = P(ps(owner, s) + PS_OWN_RNG);
             bool dirty = skill_update(owner, s, dt, own_prev, reserved_any, phase, distance, r);
             rng_stream = NO_RNG_STREAM;
