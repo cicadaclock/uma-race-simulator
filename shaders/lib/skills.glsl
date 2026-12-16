@@ -14,7 +14,8 @@
 #include "skills_eval.glsl"
 // check_activate: the terms with own state, then check_pure. s is the owner's skill.
 bool check_activate(uint owner, uint s, uint pt, uint st, bool was_activated, bool others_activated) {
-    uint kind = P(pt + PT_KIND), op = P(pt + PT_OP);
+    uint meta = P(pt + PT_META);
+    uint kind = meta & 0xffu, op = (meta >> 8u) & 0xfu;
     int rh = Pi(pt + PT_RH);
     if (kind == K_RANDOM_LOT_OTHER_ACTIVATE) {
         if (Sb(st + 1u) && others_activated) return true;
@@ -86,7 +87,7 @@ bool check_activate(uint owner, uint s, uint pt, uint st, bool was_activated, bo
 
 // trigger_update: one term. Returns its is_activated; stores it where something reads it later.
 bool trigger_update(uint owner, uint s, uint pt, bool keeps, float dt, bool reserved, bool others_activated) {
-    uint kind = P(pt + PT_KIND), st = P(pt + PT_STATE);
+    uint kind = pt_kind(pt), st = P(pt + PT_STATE);
     bool prev_act = st != NO_STATE && Sb(st);
     if (kind == K_NULL) return prev_act;
     bool act = check_activate(owner, s, pt, st, prev_act, others_activated);
@@ -102,8 +103,8 @@ bool trigger_update(uint owner, uint s, uint pt, bool keeps, float dt, bool rese
         Ssetb(st + 1u, true);
         if (P(pt + PT_P0) != 0u) {
             Ssetb(st + 2u, true);
-            Ssetf(st + 3u, Pf(pt + PT_P1));
-            Ssetf(st + 4u, Pf(pt + PT_P2));
+            Ssetf(st + 3u, Pf(PR_FINAL_CORNER_MID));
+            Ssetf(st + 4u, Pf(PR_FINAL_CORNER_END));
         } else {
             Ssetb(st + 2u, false);
         }
@@ -157,7 +158,8 @@ bool term_wake(uint owner, uint pt, uint st, out int wp, out float wd) {
     wp = I32_MIN;
     wd = -F32_INF;
     if (!term_is_pure(pt, st)) return false;
-    uint kind = P(pt + PT_KIND), op = P(pt + PT_OP), fixed_fact = P(pt + PT_FIXED);
+    uint meta = P(pt + PT_META);
+    uint kind = meta & 0xffu, op = (meta >> 8u) & 0xfu, fixed_fact = (meta >> 12u) & 3u;
     int rh = Pi(pt + PT_RH);
     bool never = false;
     if (fixed_fact != 0u) {
@@ -190,6 +192,20 @@ bool term_wake(uint owner, uint pt, uint st, out int wp, out float wd) {
         uint n = S(st + 1u);
         never = n == 0u || h_distance(owner) > Sf(st + 4u + 2u * (n - 1u));
         if (n > 0u) wd = Sf(st + 3u);
+    } else if (kind == K_FURLONG || kind == K_ACTIVATE_COUNT_LATER_HALF) {
+        bool furlong = kind == K_FURLONG;
+        int lh = furlong ? floor_to_int((h_distance(owner) + 0.5) * uintBitsToFloat(0x3ba3d70au)) : h_act_count_by_distance(owner, 1u);
+        int from;
+        never = !growing_from(lh, op, rh, from);
+        if (from > 0) wd = furlong ? float(min(from, 50000) * 200 - 1) : float(r_course_distance()) * 0.5;
+    } else if (kind == K_CORNER || kind == K_FINAL_CORNER) {
+        if (!check_value(0, op, rh)) wd = Pf(kind == K_CORNER ? PR_CORNER_FROM : PR_FINAL_CORNER_FROM);
+    } else if (kind == K_ORDER_FINAL_CORNER_END) {
+        if (h_final_corner_end_order(owner) == -1) wd = Pf(PR_FINAL_CORNER_FROM);
+    } else if (kind == K_LAST_SPURT || kind == K_IS_LAST_SPURT) {
+        if (h_ls_calc_count(owner) <= 0 && (kind == K_LAST_SPURT || !check_value(0, op, rh))) wp = 2;
+    } else if (kind == K_ORDER_LAST_SPURT) {
+        if (h_last_spurt_order(owner) < 0) wp = 2;
     }
     if (never) {
         wp = I32_MAX;
@@ -219,8 +235,8 @@ bool collection_update(uint owner, uint s, uint first, uint count, uint flags, u
         bool probe = it < 0;
         uint k = probe ? sentinel : uint(it);
         uint pt = first + k * PT_WORDS;
-        uint g = P(pt + PT_GROUP);
-        if (!probe && P(first + start * PT_WORDS + PT_GROUP) != g) {
+        uint g = pt_group(pt);
+        if (!probe && pt_group(first + start * PT_WORDS) != g) {
             if (!group_failed) any = true;
             start = k;
             group_failed = false;
@@ -228,14 +244,14 @@ bool collection_update(uint owner, uint s, uint first, uint count, uint flags, u
         uint st = P(pt + PT_STATE);
         if (!probe && group_failed && !lot_other && term_is_pure(pt, st)) continue;
         bool others = false;
-        if (!probe && P(pt + PT_KIND) == K_RANDOM_LOT_OTHER_ACTIVATE) {
+        if (!probe && pt_kind(pt) == K_RANDOM_LOT_OTHER_ACTIVATE) {
             others = true;
-            for (uint j = start; j < count && P(first + j * PT_WORDS + PT_GROUP) == g; j++) {
+            for (uint j = start; j < count && pt_group(first + j * PT_WORDS) == g; j++) {
                 uint jst = P(first + j * PT_WORDS + PT_STATE);
                 if (j != k && (jst == NO_STATE || !Sb(jst))) others = false;
             }
         }
-        bool keeps = !probe && (lot_other || P(pt + PT_KIND) == K_CHANGE_ORDER);
+        bool keeps = !probe && (lot_other || pt_kind(pt) == K_CHANGE_ORDER);
         bool act = trigger_update(owner, s, pt, keeps, dt, !probe && reserved, others);
         if (probe) {
             // The sentinel (a pure term) is still false: asleep.
@@ -255,7 +271,7 @@ bool collection_update(uint owner, uint s, uint first, uint count, uint flags, u
     float wd = F32_INF, gd = -F32_INF;
     for (uint k = 0u; k < count; k++) {
         uint pt = first + k * PT_WORDS;
-        if (k > 0u && P(pt + PT_GROUP) != P(pt - PT_WORDS + PT_GROUP)) {
+        if (k > 0u && pt_group(pt) != pt_group(pt - PT_WORDS)) {
             wp = min(wp, gp);
             wd = rmin(wd, gd);
             gp = I32_MIN;
@@ -276,7 +292,7 @@ bool collection_update(uint owner, uint s, uint first, uint count, uint flags, u
     }
     uint ns = NO_SENTINEL;
     if (pure && !(any || any_empty || lot_other)) {
-        bool one_group = count == 0u || P(first + PT_GROUP) == P(first + (count - 1u) * PT_WORDS + PT_GROUP);
+        bool one_group = count == 0u || pt_group(first) == pt_group(first + (count - 1u) * PT_WORDS);
         if (first_failed >= 0 && one_group) ns = uint(first_failed);
     } else {
         wp = I32_MIN;
@@ -316,7 +332,7 @@ void push_modifier(uint det, uint pa, uint aa, uint h, int param, bool set_kind,
     if (lo == 0xffffffffu) set_r_next_modifier_id(1u, hi + 1u);
     uint flags = (set_kind ? MOD_SET : 0u) | (one_time ? MOD_ONE_TIME : 0u) | (!one_time && 0.0 > time ? MOD_INFINITE : 0u);
     add_modifier(h, Modifier(param, flags, one_time ? 0.0 : time, v, lo, hi));
-    if (P(det + PD_TIME_USAGE) == 4u || P(pa + PA_AA_KIND) != 0u) ability_note_id(aa, lo);
+    if (pd_time_usage(det) == 4u || pa_aa_kind(pa) != 0u) ability_note_id(aa, lo);
 }
 
 // Targets of an ability (target.rs), in sel_at(0..sel_n). The lists are in scratch planes rather than private
@@ -500,11 +516,11 @@ void select_targets(uint owner, int type, int v) {
 
 // calc_target: types 1..=23; a debuff drops horses with debuff cancel (the owner too) and the owner's teammates.
 void calc_targets(uint owner, uint pa) {
-    int type = Pi(pa + PA_TARGET_TYPE);
+    int type = pa_target_type(pa);
     sel_n = 0u;
     if (type < 1 || type > 23) return;
     select_targets(owner, type, Pi(pa + PA_TARGET_VALUE));
-    if (P(pa + PA_TARGET_IS_DEBUFF) != 0u) {
+    if (pa_flag(pa, PAF_DEBUFF)) {
         uint w = 0u;
         int a = team_id(owner);
         for (uint k = 0u; k < sel_n; k++) {
@@ -522,10 +538,10 @@ void calc_targets(uint owner, uint pa) {
 
 // value.rs ability_value: read once per activation (usages 8 / 9 draw).
 float ability_value(uint owner, uint pa) {
-    if (P(pa + PA_IS_FIXED) != 0u) return Pf(pa + PA_FIXED_VALUE);
-    uint usage = P(pa + PA_USAGE);
+    if (pa_flag(pa, PAF_FIXED)) return Pf(pa + PA_FIXED_VALUE);
+    uint usage = pa_usage(pa);
     float base = Pf(pa + PA_BASE);
-    uint table = P(pa + PA_TABLE), tn = P(pa + PA_TABLE_COUNT);
+    uint table = P(pa + PA_TABLE), tn = pa_table_count(pa);
     float mul = 1.0;
     if (usage == 8u || usage == 9u) {
         uint arr = P(usage == 8u ? PR_RANDOM1 : PR_RANDOM2), an = P(usage == 8u ? PR_RANDOM1_COUNT : PR_RANDOM2_COUNT);
@@ -575,13 +591,13 @@ void ability_activate(uint owner, uint s, uint det, uint pa, bool is_additional)
     uint aa = P(pa + PA_STATE);
     float v = ability_value(owner, pa);
     Ssetf(aa + AA_VALUE_ON_ACTIVATE, v);
-    if (P(pa + PA_AA_TYPE) == 0u) {
+    if (!pa_flag(pa, PAF_AA_TYPE)) {
         if (is_additional) Sset(aa + AA_ADDITIONAL_ACTIVATE_COUNT, S(aa + AA_ADDITIONAL_ACTIVATE_COUNT) + 1u);
     } else {
         if (!is_additional) return;
         Sset(aa + AA_ADDITIONAL_ACTIVATE_COUNT, S(aa + AA_ADDITIONAL_ACTIVATE_COUNT) + 1u);
     }
-    int type = Pi(pa + PA_TYPE);
+    int type = pa_type(pa);
     if (type != 36 && type != 37 && (skill_observation(owner, s) & OBS_MUTED) != 0u) return;
     float time = Sf(P(det + PD_STATE) + AD_LEFT_TIME);
     // The modifiers of the type, pushed below by one push_modifier call (inlined once): n of them, the first with
@@ -653,11 +669,11 @@ void ability_add_time(uint pa, float extra) {
 
 // Additional activations earned this frame (counted against the cap).
 int calc_additional_activate_count(uint owner, uint s, uint pa) {
-    uint kind = P(pa + PA_AA_KIND);
+    uint kind = pa_aa_kind(pa);
     // Most abilities have none: nothing of the state is read for them.
     if (kind != 1u && kind != 2u) return 0;
     uint aa = P(pa + PA_STATE);
-    int mx = Pi(pa + PA_AA_MAX), count = Si(aa + AA_AA_COUNT);
+    int mx = pa_aa_max(pa), count = Si(aa + AA_AA_COUNT);
     if (kind == 1u) {
         if (h_ocu_changed(owner) && count < mx) {
             Sseti(aa + AA_AA_COUNT, count + 1);
@@ -687,9 +703,9 @@ int calc_additional_activate_count(uint owner, uint s, uint pa) {
 
 // value.rs ability_time: the duration, read when the detail activates.
 float ability_time(uint owner, uint det) {
-    uint usage = P(det + PD_TIME_USAGE);
+    uint usage = pd_time_usage(det);
     float base = Pf(det + PD_TIME_BASE);
-    uint table = P(det + PD_TIME_TABLE), tn = P(det + PD_TIME_TABLE_COUNT);
+    uint table = P(det + PD_TIME_TABLE), tn = pd_time_table_count(det);
     float mul;
     if (usage == 2u) {
         float per = Pf(table), mn = Pf(table + 1u), mx = Pf(table + 2u);
@@ -719,14 +735,11 @@ void detail_activate(uint owner, uint s, uint d) {
     uint det = pd(owner, s, d), a = P(det + PD_STATE);
     Ssetb(a + AD_IS_ACTIVATED, true);
     Ssetf(a + AD_LEFT_TIME, ability_time(owner, det));
-    uint n = P(det + PD_ABILITY_COUNT);
-    for (uint k = 0u; k < n; k++) {
-        uint pa = P(det + PD_ABILITIES) + k * PA_WORDS;
-        if (P(pa + PA_PRESENT) != 0u) ability_activate(owner, s, det, pa, false);
-    }
+    uint n = pd_ability_count(det);
+    for (uint k = 0u; k < n; k++) ability_activate(owner, s, det, pa_at(det, k), false);
     uint counters = P(ps(owner, s) + PS_COUNTERS);
     Sset(counters + SC_EVENTS, S(counters + SC_EVENTS) + 1u);
-    if (P(det + PD_IS_NOT_ACTIVATE_SKILL) != 0u) return;
+    if (pd_flag(det, PDF_NOT_ACTIVATE_SKILL)) return;
     uint acts = P(ph(owner) + PH_ACTIVATE_DETAILS);
     if (!list_contains(acts, detail_code(s, d))) list_push(acts, detail_code(s, d));
     Sset(counters + SC_SPANS, S(counters + SC_SPANS) + 1u);
@@ -740,27 +753,26 @@ void detail_activate(uint owner, uint s, uint d) {
     set_h_act_count_by_distance(owner, later_half, h_act_count_by_distance(owner, later_half) + 1);
     bool heal = false;
     for (uint k = 0u; k < n; k++) {
-        uint pa = P(det + PD_ABILITIES) + k * PA_WORDS;
-        if (P(pa + PA_PRESENT) != 0u && Pi(pa + PA_TYPE) == 9 && Sf(P(pa + PA_STATE) + AA_VALUE_ON_ACTIVATE) > 0.0) heal = true;
+        uint pa = pa_at(det, k);
+        if (pa_type(pa) == 9 && Sf(P(pa + PA_STATE) + AA_VALUE_ON_ACTIVATE) > 0.0) heal = true;
     }
     if (heal) set_h_act_heal_count(owner, h_act_heal_count(owner) + 1);
-    if (P(ps(owner, s) + PS_IS_SPECIFIC) != 0u) set_h_act_tag_group_count(owner, h_act_tag_group_count(owner) + 1);
+    if (ps_flag(owner, s, PSF_SPECIFIC)) set_h_act_tag_group_count(owner, h_act_tag_group_count(owner) + 1);
 }
 
 // Runs an activated detail; true when it ended this frame.
 bool detail_update_skill(uint owner, uint s, uint d, float dt) {
     uint det = pd(owner, s, d), a = P(det + PD_STATE);
-    bool infinite = P(det + PD_IS_TIME_INFINITE) != 0u;
+    bool infinite = pd_flag(det, PDF_TIME_INFINITE);
     if (Sb(a + AD_IS_ACTIVATED)) {
-        for (uint k = 0u; k < P(det + PD_ABILITY_COUNT); k++) {
-            uint pa = P(det + PD_ABILITIES) + k * PA_WORDS;
-            if (P(pa + PA_PRESENT) == 0u) continue;
+        for (uint k = 0u; k < pd_ability_count(det); k++) {
+            uint pa = pa_at(det, k);
             int n = calc_additional_activate_count(owner, s, pa);
             for (int j = 0; j < n; j++) ability_activate(owner, s, det, pa, true);
         }
         if (!infinite) {
             float add = 0.0;
-            if (P(det + PD_TIME_USAGE) == 4u) {
+            if (pd_time_usage(det) == 4u) {
                 // update_ability_time: each frame the horse gains a position adds time, up to a count.
                 uint table = P(det + PD_TIME_TABLE);
                 if (!h_ocu_changed(owner) || Pf(table) <= float(Si(a + AD_INCREMENT_COUNT))) {
@@ -773,10 +785,7 @@ bool detail_update_skill(uint owner, uint s, uint d, float dt) {
             }
             if (0.0 < add) {
                 Ssetf(a + AD_LEFT_TIME, add + Sf(a + AD_LEFT_TIME));
-                for (uint k = 0u; k < P(det + PD_ABILITY_COUNT); k++) {
-                    uint pa = P(det + PD_ABILITIES) + k * PA_WORDS;
-                    if (P(pa + PA_PRESENT) != 0u) ability_add_time(pa, add);
-                }
+                for (uint k = 0u; k < pd_ability_count(det); k++) ability_add_time(pa_at(det, k), add);
             }
         }
     }
@@ -795,14 +804,15 @@ bool detail_update_trigger_and_activate(uint owner, uint s, uint d, float dt, bo
                                         int kwp, float kwd, int phase, float distance, inout bool dirty) {
     bool reserved = reserved_any && detail_is_reserved(owner, s, d);
     uint det = pd(owner, s, d), a = P(det + PD_STATE);
-    bool need_pre = (P(det + PD_PRE_FLAGS) & 1u) != 0u && (fresh ? kpre : Sb(a + AD_NEED_PRE));
+    uint dflags = P(det + PD_FLAGS), counts = P(det + PD_COUNTS);
+    bool need_pre = (dflags & 1u) != 0u && (fresh ? kpre : Sb(a + AD_NEED_PRE));
     bool check_pre = !reserved && need_pre;
-    if (!check_pre && (P(det + PD_MAIN_FLAGS) & 1u) == 0u) return false;
+    if (!check_pre && (dflags & 8u) == 0u) return false;
     for (uint slot = check_pre ? 0u : 1u; slot < 2u; slot++) {
         bool pre = slot == 0u;
         uint first = P(det + (pre ? PD_PRE : PD_MAIN));
-        uint count = P(det + (pre ? PD_PRE_COUNT : PD_MAIN_COUNT));
-        uint flags = P(det + (pre ? PD_PRE_FLAGS : PD_MAIN_FLAGS));
+        uint count = (counts >> (pre ? 0u : 8u)) & 0xffu;
+        uint flags = (dflags >> (pre ? 0u : 3u)) & 7u;
         uint wake = a + (pre ? AD_PRE_WAKE_PHASE : AD_MAIN_WAKE_PHASE);
         // The wake read is the next collection's: the precondition's while it is pending. After a precondition has
         // been updated the condition's is read again.
@@ -841,9 +851,9 @@ struct SkillRead {
 
 // Whether a detail has a precondition, a condition, its own cooldown. A detail with none of them (the unused
 // second detail of most skills) never activates: nothing of its state is read.
-bool detail_has_pre(uint det) { return (P(det + PD_PRE_FLAGS) & 1u) != 0u; }
-bool detail_has_main(uint det) { return (P(det + PD_MAIN_FLAGS) & 1u) != 0u; }
-bool detail_own_cd(uint det) { return P(det + PD_IS_USE_DETAIL_COOL_DOWN) != 0u; }
+bool detail_has_pre(uint det) { return (pd_pre_flags(det) & 1u) != 0u; }
+bool detail_has_main(uint det) { return (pd_main_flags(det) & 1u) != 0u; }
+bool detail_own_cd(uint det) { return pd_flag(det, PDF_OWN_COOL_DOWN); }
 bool detail_live(uint det) { return detail_own_cd(det) || detail_has_pre(det) || detail_has_main(det); }
 
 // is_dormant's tests on the skill at this phase and distance of the horse (they do not change in the skill
@@ -896,8 +906,8 @@ bool skill_dormant(uint owner, uint s, int phase, float distance, out SkillRead 
     r.wd0 = r.pre0 ? pw0 : mw0;
     if (detail_own_cd(det0) || detail_own_cd(det1)) return false;
     if (r.act0 || act1) {
-        bool needs0 = r.act0 && P(det0 + PD_IS_STATIC_INFINITE) == 0u;
-        bool needs1 = act1 && P(det1 + PD_IS_STATIC_INFINITE) == 0u;
+        bool needs0 = r.act0 && !pd_flag(det0, PDF_STATIC_INFINITE);
+        bool needs1 = act1 && !pd_flag(det1, PDF_STATIC_INFINITE);
         return !(needs0 || needs1);
     }
     if (r.cd_wake == 0xffffffffu) return true;
@@ -980,7 +990,7 @@ bool skill_update(uint owner, uint s, float dt, bool own_prev, bool reserved_any
             }
         } else if (trigger && detail_update_trigger_and_activate(owner, s, d, dt, reserved_any, fresh, r.pre0, r.wp0, r.wd0, phase, distance, dirty)) {
             if (!own_cd) activated_one = true;
-            if (!own_cd || P(det + PD_IS_NOT_ACTIVATE_SKILL) == 0u) add_prev_activate_detail(owner, s, d);
+            if (!own_cd || !pd_flag(det, PDF_NOT_ACTIVATE_SKILL)) add_prev_activate_detail(owner, s, d);
         }
     }
     return dirty;
@@ -989,11 +999,12 @@ bool skill_update(uint owner, uint s, float dt, bool own_prev, bool reserved_any
 // Whether skill s can be reserved for random activation in this pass (pass 1 also takes normal skills).
 bool random_activate_eligible(uint owner, uint s, uint pass, uint acts, uint res) {
     uint sp = ps(owner, s);
-    int rarity = Pi(sp + PS_RARITY), id = Pi(sp + PS_ID);
+    uint meta = P(sp + PS_META);
+    int rarity = int(meta & 0xffu), id = Pi(sp + PS_ID);
     bool rare_ok = rarity == 2 || rarity == 6 || (pass == 1u && rarity == 1);
     uint wake = S(skill_state(owner, s));
     bool cd_ok = wake == 0u || (wake != 0xffffffffu && r_step_count() >= wake);
-    if (!rare_ok || P(sp + PS_TIME_MINUS_ONE) != 0u || !cd_ok || Pi(sp + PS_IS_GENERAL) != 1) return false;
+    if (!rare_ok || (meta & PSF_TIME_MINUS_ONE) != 0u || !cd_ok || (meta & PSF_GENERAL) == 0u) return false;
     for (uint k = 0u; k < list_count(acts); k++) {
         if (skill_id(owner, list_get(acts, k) / 2u) == id) return false;
     }
@@ -1072,9 +1083,12 @@ void skills_update_group(uint owner, int priority, float dt) {
     float distance = h_distance(owner);
     uint prev = P(ph(owner) + PH_PREV_DETAILS);
     bool reserved_any = list_count(P(ph(owner) + PH_RESERVED_IDS)) != 0u;
+    uint prev_count = list_count(prev);
+    if (!reserved_any && prev_count == 0u && distance < Sf(sleep + n)) return;
     // Bit s: skill s may be on the list; bit 31 stands for every skill from 31 on.
     uint in_prev = 0u;
-    for (uint k = 0u; k < list_count(prev); k++) in_prev |= 1u << min(list_get(prev, k) / 2u, 31u);
+    for (uint k = 0u; k < prev_count; k++) in_prev |= 1u << min(list_get(prev, k) / 2u, 31u);
+    bool refreshed = false;
     for (uint k0 = 0u; k0 < n; k0 += 32u) {
         uint asleep = 0u;
         [[unroll]] for (uint j = 0u; j < 32u; j++) {
@@ -1101,9 +1115,13 @@ void skills_update_group(uint owner, int priority, float dt) {
             rng_stream = P(ps(owner, s) + PS_OWN_RNG);
             bool dirty = skill_update(owner, s, dt, own_prev, reserved_any, phase, distance, r);
             rng_stream = NO_RNG_STREAM;
-            if (dirty) skill_refresh_sleep(owner, s);
+            if (dirty) {
+                skill_refresh_sleep(owner, s);
+                refreshed = true;
+            }
         }
     }
+    if (refreshed) skill_refresh_min_sleep(sleep, n);
 }
 
 // The stages run once per distinct skill program among the lanes of a subgroup, with sk_base the same in every lane

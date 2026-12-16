@@ -228,8 +228,9 @@ int value_lh(uint owner, uint kind, uint pt) {
             { r = c == 1 ? 2 : (c == 2 ? 1 : 0); break; }
         }
         case K_RUNNING_STYLE_TEMPTATION_COUNT: {
-            uint style = P(pt + PT_P0);
-            bool only_opp = P(pt + PT_P1) != 0u;
+            uint p0 = P(pt + PT_P0);
+            uint style = p0 & 0xffu;
+            bool only_opp = (p0 >> 8u) != 0u;
             int n = r_style_rushed_len(style);
             if (!only_opp) { r = n; break; }
             int t = team_id(h), c = 0;
@@ -298,15 +299,12 @@ bool other_activate_advantage(uint owner, int target_type) {
         for (uint k = 0u; k < list_count(cached); k++) {
             uint code = list_get(cached, k);
             uint det = pd(hi, code / 2u, code % 2u);
-            for (uint ab = 0u; ab < P(det + PD_ABILITY_COUNT); ab++) {
-                uint pa = P(det + PD_ABILITIES) + ab * PA_WORDS;
-                int ty = 0;
-                float v = 0.0;
-                if (P(pa + PA_PRESENT) != 0u) {
-                    ty = Pi(pa + PA_TYPE);
-                    v = Sf(P(pa + PA_STATE) + AA_VALUE_ON_ACTIVATE);
-                }
+            if (target_type == 0 && pd_flag(det, PDF_EMPTY_ABILITY)) return true;
+            for (uint ab = 0u; ab < pd_ability_count(det); ab++) {
+                uint pa = pa_at(det, ab);
+                int ty = pa_type(pa);
                 if (ty != target_type) continue;
+                float v = Sf(P(pa + PA_STATE) + AA_VALUE_ON_ACTIVATE);
                 if (ty == 9) {
                     if (v > 0.0) return true;
                 } else if (!is_skill_demerit(ty, v)) {
@@ -318,15 +316,16 @@ bool other_activate_advantage(uint owner, int target_type) {
     return false;
 }
 
-// Whether the owner's previous-frame details include a skill with one of the tags.
-bool activate_tag_group(uint owner, uint tags, uint tag_count) {
+// Whether the owner's previous-frame details include a skill with one of the tags (count, then the tags).
+bool activate_tag_group(uint owner, uint tags) {
     uint prev = P(ph(owner) + PH_PREV_DETAILS);
+    uint tag_count = P(tags);
     for (uint k = 0u; k < list_count(prev); k++) {
         uint sp = ps(owner, list_get(prev, k) / 2u);
-        for (uint t = 0u; t < P(sp + PS_TAG_COUNT); t++) {
+        for (uint t = 0u; t < P(sp + PS_META) >> 16u; t++) {
             uint tag = P(P(sp + PS_TAGS) + t);
             for (uint g = 0u; g < tag_count; g++) {
-                if (P(tags + g) == tag) return true;
+                if (P(tags + 1u + g) == tag) return true;
             }
         }
     }
@@ -337,7 +336,10 @@ bool activate_tag_group(uint owner, uint tags, uint tag_count) {
 // value_lh shares the one call at the end (each call site is a full copy of value_lh once inlined); `gate` is the
 // kind's precondition for reading it.
 bool check_pure(uint owner, uint pt, uint st) {
-    uint kind = P(pt + PT_KIND), op = P(pt + PT_OP);
+    uint meta = P(pt + PT_META);
+    uint fixed_fact = (meta >> 12u) & 3u;
+    if (fixed_fact != 0u) return fixed_fact == 1u;
+    uint kind = meta & 0xffu, op = (meta >> 8u) & 0xfu;
     int rh = Pi(pt + PT_RH);
     uint h = owner;
     bool gate = true;
@@ -375,7 +377,7 @@ bool check_pure(uint owner, uint pt, uint st) {
         }
         case K_USED_PARTICULAR_SKILL_ID: return list_contains(P(ph(h) + PH_USED_IDS), P(pt + PT_P0));
         case K_OTHER_CHARACTER_ACTIVATE_ADVANTAGE_SKILL: return other_activate_advantage(h, Pi(pt + PT_P0));
-        case K_ACTIVATE_SKILL_TAG_GROUP: return activate_tag_group(h, P(pt + PT_P0), P(pt + PT_P1));
+        case K_ACTIVATE_SKILL_TAG_GROUP: return activate_tag_group(h, P(pt + PT_P0));
         case K_FINAL_CORNER_LATER_HALF: {
             if (!(Sb(st + 1u) && Sb(st + 2u))) return false;
             float d = h_distance(h);
@@ -403,7 +405,7 @@ bool check_pure(uint owner, uint pt, uint st) {
 
 // is_pure: terms whose update has no effect but is_activated.
 bool term_is_pure(uint pt, uint st) {
-    uint kind = P(pt + PT_KIND);
+    uint kind = pt_kind(pt);
     if (kind == K_RANDOM_LOT_OTHER_ACTIVATE || kind == K_HP_EMPTY_ONE_TIME || kind == K_CHANGE_ORDER || kind == K_SAME_SKILL_HORSE_COUNT
         || kind == K_ACTIVATE_OTHER_SKILL_DETAIL || kind == K_IS_ACTIVATE_ANY_SKILL || kind == K_LAST_STRAIGHT_ONE_TIME) {
         return false;

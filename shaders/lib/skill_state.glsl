@@ -110,11 +110,33 @@ void list_clear(uint at) {
 // A detail in the lists: skill * 2 + detail.
 uint detail_code(uint s, uint d) { return s * 2u + d; }
 
+const uint PDF_TIME_INFINITE = 1u << 16, PDF_STATIC_INFINITE = 1u << 17, PDF_NOT_ACTIVATE_SKILL = 1u << 18,
+           PDF_OWN_COOL_DOWN = 1u << 19, PDF_EMPTY_ABILITY = 1u << 20;
+const uint PAF_FIXED = 1u << 24, PAF_DEBUFF = 1u << 25, PAF_AA_TYPE = 1u << 28;
+const uint PSF_GENERAL = 1u << 8, PSF_TIME_MINUS_ONE = 1u << 9, PSF_SPECIFIC = 1u << 10;
+uint pt_kind(uint pt) { return P(pt + PT_META) & 0xffu; }
+uint pt_group(uint pt) { return P(pt + PT_META) >> 16u; }
+bool pd_flag(uint det, uint f) { return (P(det + PD_FLAGS) & f) != 0u; }
+uint pd_pre_flags(uint det) { return P(det + PD_FLAGS) & 7u; }
+uint pd_main_flags(uint det) { return (P(det + PD_FLAGS) >> 3u) & 7u; }
+uint pd_time_usage(uint det) { return (P(det + PD_FLAGS) >> 8u) & 0xffu; }
+uint pd_ability_count(uint det) { return (P(det + PD_COUNTS) >> 16u) & 0xffu; }
+uint pd_time_table_count(uint det) { return P(det + PD_COUNTS) >> 24u; }
+uint pa_at(uint det, uint k) { return P(det + PD_ABILITIES) + k * PA_WORDS; }
+int pa_type(uint pa) { return int(P(pa + PA_META) & 0xffu); }
+uint pa_usage(uint pa) { return (P(pa + PA_META) >> 8u) & 0xffu; }
+int pa_target_type(uint pa) { return int((P(pa + PA_META) >> 16u) & 0xffu); }
+bool pa_flag(uint pa, uint f) { return (P(pa + PA_META) & f) != 0u; }
+uint pa_aa_kind(uint pa) { return (P(pa + PA_META) >> 26u) & 3u; }
+uint pa_table_count(uint pa) { return P(pa + PA_COUNTS) & 0xffffu; }
+int pa_aa_max(uint pa) { return int(P(pa + PA_COUNTS) >> 16u); }
+bool ps_flag(uint h, uint s, uint f) { return (P(ps(h, s) + PS_META) & f) != 0u; }
+
 
 // ---- stopping (mod.rs detail_stop, ability::stop)
 
 void ability_stop(uint det, uint pa) {
-    if (P(det + PD_TIME_USAGE) != 4u && P(pa + PA_AA_KIND) == 0u) return;
+    if (pd_time_usage(det) != 4u && pa_aa_kind(pa) == 0u) return;
     uint aa = P(pa + PA_STATE);
     for (uint k = 0u; k < 2u * MAX_RUNS; k++) Sset(aa + AA_RUNS + k, 0u);
     Sset(aa + AA_RUN_COUNT, 0u);
@@ -125,11 +147,8 @@ void detail_stop(uint owner, uint s, uint d) {
     uint det = pd(owner, s, d), a = P(det + PD_STATE);
     if (a == NO_STATE || !Sb(a + AD_IS_ACTIVATED)) return;
     Ssetb(a + AD_IS_ACTIVATED, false);
-    for (uint k = 0u; k < P(det + PD_ABILITY_COUNT); k++) {
-        uint pa = P(det + PD_ABILITIES) + k * PA_WORDS;
-        if (P(pa + PA_PRESENT) != 0u) ability_stop(det, pa);
-    }
-    if (P(det + PD_TIME_USAGE) == 4u) {
+    for (uint k = 0u; k < pd_ability_count(det); k++) ability_stop(det, pa_at(det, k));
+    if (pd_time_usage(det) == 4u) {
         Ssetf(a + AD_ADDITIONAL_TIME, 0.0);
         Sseti(a + AD_INCREMENT_COUNT, 0);
     }
@@ -140,7 +159,7 @@ void detail_stop(uint owner, uint s, uint d) {
             break;
         }
     }
-    if (P(det + PD_IS_USE_DETAIL_COOL_DOWN) != 0u) {
+    if (pd_flag(det, PDF_OWN_COOL_DOWN)) {
         Ssetf(a + AD_COOL_DOWN_TIME, Pf(det + PD_DEFAULT_COOL_DOWN_TIME));
     }
 }
@@ -168,14 +187,14 @@ float skill_sleep_distance(uint h, uint s) {
     uint sst = skill_state(h, s);
     uint det0 = pd(h, s, 0u), det1 = pd(h, s, 1u);
     uint a0 = P(det0 + PD_STATE), a1 = P(det1 + PD_STATE);
-    bool own0 = P(det0 + PD_IS_USE_DETAIL_COOL_DOWN) != 0u, own1 = P(det1 + PD_IS_USE_DETAIL_COOL_DOWN) != 0u;
-    bool live1 = own1 || (P(det1 + PD_PRE_FLAGS) & 1u) != 0u || (P(det1 + PD_MAIN_FLAGS) & 1u) != 0u;
+    bool own0 = pd_flag(det0, PDF_OWN_COOL_DOWN), own1 = pd_flag(det1, PDF_OWN_COOL_DOWN);
+    bool live1 = own1 || (pd_pre_flags(det1) & 1u) != 0u || (pd_main_flags(det1) & 1u) != 0u;
     if (own0 || own1) return -F32_INF;
     bool act0 = Sb(a0 + AD_IS_ACTIVATED);
     bool act1 = live1 && Sb(a1 + AD_IS_ACTIVATED);
     if (act0 || act1) {
-        bool needs0 = act0 && P(det0 + PD_IS_STATIC_INFINITE) == 0u;
-        bool needs1 = act1 && P(det1 + PD_IS_STATIC_INFINITE) == 0u;
+        bool needs0 = act0 && !pd_flag(det0, PDF_STATIC_INFINITE);
+        bool needs1 = act1 && !pd_flag(det1, PDF_STATIC_INFINITE);
         return (needs0 || needs1) ? -F32_INF : F32_INF;
     }
     uint cd_wake = S(sst);
@@ -186,8 +205,8 @@ float skill_sleep_distance(uint h, uint s) {
     for (uint d = 0u; d < 2u; d++) {
         if (d == 1u && !live1) continue;
         uint det = d == 0u ? det0 : det1, a = d == 0u ? a0 : a1;
-        bool pre = (P(det + PD_PRE_FLAGS) & 1u) != 0u && Sb(a + AD_NEED_PRE);
-        if (!pre && (P(det + PD_MAIN_FLAGS) & 1u) == 0u) continue;
+        bool pre = (pd_pre_flags(det) & 1u) != 0u && Sb(a + AD_NEED_PRE);
+        if (!pre && (pd_main_flags(det) & 1u) == 0u) continue;
         uint wake = a + (pre ? AD_PRE_WAKE_PHASE : AD_MAIN_WAKE_PHASE);
         float st = phase_start(Si(wake)), wd = Sf(wake + 1u);
         float t = st > wd ? st : wd;
@@ -199,12 +218,24 @@ float skill_sleep_distance(uint h, uint s) {
 
 void skill_refresh_sleep(uint h, uint s) { Ssetf(P(ps(h, s) + PS_SLEEP), skill_sleep_distance(h, s)); }
 
+void skill_refresh_min_sleep(uint sleep, uint n) {
+    float m = F32_INF;
+    for (uint k = 0u; k < n; k++) {
+        float v = Sf(sleep + k);
+        if (v < m) m = v;
+    }
+    Ssetf(sleep + n, m);
+}
+
 // skill::clear_skills: a finished horse's details all stop (the skill list is kept).
 void clear_skills(uint h) {
     for (uint s = 0u; s < skill_count(h); s++) {
         for (uint d = 0u; d < 2u; d++) detail_stop(h, s, d);
         skill_refresh_sleep(h, s);
     }
+    uint at = ph(h);
+    skill_refresh_min_sleep(P(at + PH_PRIO1_SLEEP), P(at + PH_PRIO1_COUNT));
+    skill_refresh_min_sleep(P(at + PH_PRIO0_SLEEP), P(at + PH_PRIO0_COUNT));
 }
 
 // ---- EndOfFrame
@@ -226,9 +257,9 @@ void cache_skill_lists() {
         for (uint k = 0u; k < list_count(cached); k++) {
             uint code = list_get(cached, k);
             uint det = pd(h, code / 2u, code % 2u);
-            for (uint ab = 0u; ab < P(det + PD_ABILITY_COUNT); ab++) {
-                uint pa = P(det + PD_ABILITIES) + ab * PA_WORDS;
-                if (P(pa + PA_PRESENT) != 0u && Pi(pa + PA_TYPE) == 9 && Sf(P(pa + PA_STATE) + AA_VALUE_ON_ACTIVATE) > 0.0) is_heal = true;
+            for (uint ab = 0u; ab < pd_ability_count(det); ab++) {
+                uint pa = pa_at(det, ab);
+                if (pa_type(pa) == 9 && Sf(P(pa + PA_STATE) + AA_VALUE_ON_ACTIVATE) > 0.0) is_heal = true;
             }
         }
         if (!is_heal) continue;

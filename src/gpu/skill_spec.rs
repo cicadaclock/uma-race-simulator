@@ -122,7 +122,7 @@ pub const KINDS: &[&str] = &[
     // p0: type 0..8
     "ORDER_RATE_IN_CONTINUE",
     "ORDER_RATE_OUT_CONTINUE",
-    // p0: style, p1: only opponents
+    // p0: style | only opponents << 8
     "RUNNING_STYLE_TEMPTATION_COUNT",
     // p0: only opponents
     "TEMPTATION_BEHIND",
@@ -145,12 +145,12 @@ pub const KINDS: &[&str] = &[
     "ACTIVATE_COUNT_PHASE",
     // state: prev_activate_skill_count, activate_this_skill_count
     "IS_ACTIVATE_ANY_SKILL",
-    // p0: program offset of the tags, p1: count
+    // p0: program offset of the tag count, then the tags
     "ACTIVATE_SKILL_TAG_GROUP",
     // state: prev
     "LAST_STRAIGHT_ONE_TIME",
-    // p0: final corner exists, p1: min, p2: max (what the first update computes); state: is_initialized,
-    // is_exist_final_corner, distance_min, distance_max
+    // p0: final corner exists (its min and max, what the first update computes, are PR_FINAL_CORNER_MID / END);
+    // state: is_initialized, is_exist_final_corner, distance_min, distance_max
     "FINAL_CORNER_LATER_HALF",
     // p0: retries in update; state: distance_min, distance_max, is_initialized, has_distance
     "DISTANCE",
@@ -192,6 +192,10 @@ pub const RECORDS: &[(&str, &[&str])] = &[
             "random1_count",
             "random2",
             "random2_count",
+            "corner_from",
+            "final_corner_from",
+            "final_corner_mid",
+            "final_corner_end",
         ],
     ),
     // Program: a horse.
@@ -215,12 +219,10 @@ pub const RECORDS: &[(&str, &[&str])] = &[
             "chara_id",
             "post_number",
             "popularity",
-            "final_grade",
             "base_speed",
             "base_stamina",
             "base_pow",
             "base_guts",
-            "base_wiz",
             "base_wiz_skills",
             "motivation",
             // program offset / count of the team members (team order)
@@ -231,7 +233,8 @@ pub const RECORDS: &[(&str, &[&str])] = &[
             "prio1_count",
             "prio0",
             "prio0_count",
-            // state offsets of the sleep distances of those skills, one word each in list order (see PS sleep)
+            // state offsets of the sleep distances of those skills, one word each in list order (see PS sleep), then
+            // their minimum
             "prio1_sleep",
             "prio0_sleep",
         ],
@@ -241,15 +244,9 @@ pub const RECORDS: &[(&str, &[&str])] = &[
         "PS",
         &[
             "id",
-            "priority",
-            "rarity",
-            "is_general",
-            // details[0].float_ability_time == -1
-            "time_minus_one",
-            // tags in AbilityValueUsageTagGroup1Array
-            "is_specific",
+            // rarity (bits 0..8), PSF_* bits (gpu::skills), tag count (bits 16..)
+            "meta",
             "tags",
-            "tag_count",
             "detail0",
             "detail1",
             // state: cool_down_time, is_activate_enable
@@ -272,59 +269,44 @@ pub const RECORDS: &[(&str, &[&str])] = &[
     (
         "PD",
         &[
+            // the precondition's and the condition's collection flags (bits 0..3, 3..6: 1 Collection,
+            // 2 any_empty_group, 4 has_lot_other), the time usage (bits 8..16), PDF_* bits (gpu::skills)
+            "flags",
+            // precondition term count, condition term count, ability count, time table size (8 bits each)
+            "counts",
             "default_cool_down_time",
             "default_cd_steps",
-            "time_usage",
             "time_base",
-            "time_rate",
-            "is_time_infinite",
-            "is_static_infinite",
-            "has_add_act",
-            "is_not_activate_skill",
-            "is_use_detail_cool_down",
-            // collections: program offset of the first term, term count, flags (1 Collection, 2 any_empty_group,
-            // 4 has_lot_other)
+            // collections: program offset of the first term
             "pre",
-            "pre_count",
-            "pre_flags",
             "main",
-            "main_count",
-            "main_flags",
-            "ability_count",
+            // the abilities with an effect
             "abilities",
-            // the time usage's table (pairs threshold, value) and size; usage 2: (per distance, min), (max, 0);
+            // the time usage's table (pairs threshold, value); usage 2: (per distance, min), (max, 0);
             // usage 4: (max count, add time * distance rate)
             "time_table",
-            "time_table_count",
             // state (AD)
             "state",
         ],
     ),
-    // Program: a condition term.
-    // `fixed`: for a term on a fact fixed from the start, 1 if it holds and 2 if not (trigger::fixed_truth); else 0.
-    ("PT", &["kind", "op", "rh", "group", "state", "p0", "p1", "p2", "fixed"]),
-    // Program: an ability slot.
+    // Program: a condition term. meta: kind (bits 0..8), op (8..12), fixed (12..14), group (16..). `fixed`: for a
+    // term on a fact fixed from the start, 1 if it holds and 2 if not (trigger::fixed_truth); else 0.
+    ("PT", &["meta", "rh", "state", "p0"]),
+    // Program: an ability with an effect.
     (
         "PA",
         &[
-            // 0: an ability without effect
-            "present",
-            "type",
-            "usage",
+            // type, usage, target type (8 bits each), PAF_* bits (gpu::skills), aa_kind (bits 26..28: 0 none,
+            // 1 OrderUp, 2 ActivateAnySkill)
+            "meta",
             "base",
             // usages computed at construction: the final value
             "fixed_value",
-            "is_fixed",
-            // the usage's threshold table (pairs threshold, value) and size
+            // the usage's threshold table (pairs threshold, value)
             "table",
-            "table_count",
-            "target_type",
+            // table size (bits 0..16), aa_max (16..)
+            "counts",
             "target_value",
-            "target_is_debuff",
-            "aa_type",
-            // 0 none, 1 OrderUp, 2 ActivateAnySkill
-            "aa_kind",
-            "aa_max",
             // state (AA)
             "state",
         ],

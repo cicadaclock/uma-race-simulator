@@ -573,8 +573,32 @@ fn term_wake(race: &Race, owner: usize, t: &SkillTrigger) -> Option<Wake> {
             (Some(&(lo, _)), Some(&(_, hi))) if !(h.distance > hi) => Wake::distance(lo),
             _ => Wake::NEVER,
         },
+        K::Furlong => never_or(growing(value_lh(race, owner, &t.kind), Some(i32::MIN)).map(|n| {
+            if n <= 0 { Wake::NOW } else { Wake::distance((n.min(50000) * 200 - 1) as f32) }
+        })),
+        K::ActivateCountLaterHalf => never_or(growing(h.activate_skill_count_by_distance[1], Some(i32::MIN)).map(|n| {
+            if n <= 0 { Wake::NOW } else { Wake::distance(race.info.race_course_set.distance as f32 * 0.5) }
+        })),
+        K::Corner | K::FinalCorner if check_value(0, op, rh) => Wake::NOW,
+        K::Corner => Wake::distance(corner_from(race)),
+        K::FinalCorner => Wake::distance(final_corner_from(race)),
+        K::OrderFinalCornerEnd if h.final_corner_end_order != -1 => Wake::NOW,
+        K::OrderFinalCornerEnd => Wake::distance(final_corner_from(race)),
+        K::LastSpurt | K::IsLastSpurt if h.ai.last_spurt_calc_count > 0 => Wake::NOW,
+        K::IsLastSpurt if check_value(0, op, rh) => Wake::NOW,
+        K::LastSpurt | K::IsLastSpurt => Wake::phase(2),
+        K::OrderLastSpurt if h.last_spurt_order >= 0 => Wake::NOW,
+        K::OrderLastSpurt => Wake::phase(2),
         _ => Wake::NOW,
     })
+}
+
+pub fn corner_from(race: &Race) -> f32 {
+    race.course.event_param.course_event_corner.first().map_or(f32::INFINITY, |e| e.param._distance)
+}
+
+pub fn final_corner_from(race: &Race) -> f32 {
+    race.course.corners.iter().filter(|c| c.is_final_corner).fold(f32::INFINITY, |m, c| if c.start_distance < m { c.start_distance } else { m })
 }
 
 /// For a term on a fact fixed from the start (the kinds `term_wake` wakes now or never), whether it holds; `None`
