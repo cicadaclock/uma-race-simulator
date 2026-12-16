@@ -229,7 +229,7 @@ impl<'g> GpuSim<'g> {
     fn run(&self, inputs: &[RaceInput], outcomes: bool) -> Result<(Vec<RaceOutcome>, Report)> {
         let mut out: Vec<RaceOutcome> = vec![RaceOutcome::default(); inputs.len()];
         let mut report = Report::default();
-        let (mut gpu_idx, cpu_idx): (Vec<usize>, Vec<usize>) = (0..inputs.len()).partition(|&k| !needs_cpu(self.data, &inputs[k]));
+        let (gpu_idx, cpu_idx): (Vec<usize>, Vec<usize>) = (0..inputs.len()).partition(|&k| !needs_cpu(self.data, &inputs[k]));
         report.gpu_races = gpu_idx.len();
         report.cpu_races = cpu_idx.len();
         let mut redo = cpu_idx;
@@ -274,23 +274,49 @@ impl<'g> GpuSim<'g> {
             .into_iter()
             .max()
             .unwrap_or(1);
-            if first.len() > 1 {
-                let distance = |k: usize| self.data.master.race_course_set.get(&inputs[k].course_set_id).map_or(0, |c| c.distance);
-                let mut order: Vec<usize> = (0..gpu_idx.len()).collect();
-                order.sort_by_key(|&n| (distance(gpu_idx[n]), inputs[gpu_idx[n]].horses.len(), first[&keys[n]], n));
-                gpu_idx = order.iter().map(|&n| gpu_idx[n]).collect();
-            }
             let observed = gpu_idx.iter().any(|&k| inputs[k].horses.iter().any(|h| !h.observed_skills.is_empty()));
             let runner = self.runner_for(live)?;
             let max_skill_bytes = run::skill_state_bytes(self.gpu, observed);
             // Room for lanes a little larger than the sampled ones, which the batch is sized with.
             let skill_words = skill_words + skill_words / 8;
+            let mut gpu_lanes = gpu_idx;
+            if first.len() > 1 {
+                let distance = |k: usize| self.data.master.race_course_set.get(&inputs[k].course_set_id).map_or(0, |c| c.distance);
+                let mut order: Vec<usize> = (0..gpu_lanes.len()).collect();
+                order.sort_by_key(|&n| (distance(gpu_lanes[n]), inputs[gpu_lanes[n]].horses.len(), first[&keys[n]], n));
+                let sorted_keys: Vec<u64> = order.iter().map(|&n| keys[n]).collect();
+                gpu_lanes = order.iter().map(|&n| gpu_lanes[n]).collect();
+                // Wave32 lobby alignment: when running many diverse lobbies with <32 seeds each, pad each lobby's
+                // run to a multiple of 32 lanes (dummy R_RACE_DONE=1 lanes). Every Wave32 then holds exactly ONE
+                // lobby -> 100% uniform SkillProgram/LobbyData/CourseBuffer SGPR reads and zero cross-lobby SIMT
+                // divergence, while utilizing idle SIMD wave slots on the GPU!
+                if !live && self.batch.is_none() {
+                    let max_batch = run::batch_lanes(self.gpu, skill_words, max_skill_bytes);
+                    let mut padded: Vec<usize> = Vec::with_capacity(gpu_lanes.len());
+                    let mut i = 0;
+                    while i < gpu_lanes.len() {
+                        let key = sorted_keys[i];
+                        let start = i;
+                        while i < gpu_lanes.len() && sorted_keys[i] == key {
+                            padded.push(gpu_lanes[i]);
+                            i += 1;
+                        }
+                        let rem = (i - start) % 32;
+                        if rem != 0 {
+                            padded.resize(padded.len() + (32 - rem), PAD_LANE);
+                        }
+                    }
+                    if padded.len() <= max_batch && padded.len() <= 5 * gpu_lanes.len() {
+                        gpu_lanes = padded;
+                    }
+                }
+            }
             let mut batch =
-                self.batch.unwrap_or_else(|| run::batch_lanes(self.gpu, skill_words, max_skill_bytes)).min(gpu_idx.len()).max(1);
+                self.batch.unwrap_or_else(|| run::batch_lanes(self.gpu, skill_words, max_skill_bytes)).min(gpu_lanes.len()).max(1);
             let flagged = loop {
                 let mut r = Report::default();
                 let plan = Plan { runner, batch, skill_words, max_skill_bytes, allow_live: live };
-                match self.run_gpu(inputs, &gpu_idx, &plan, outcomes, &mut out, &mut r) {
+                match self.run_gpu(inputs, &gpu_lanes, &plan, outcomes, &mut out, &mut r) {
                     Ok(f) => {
                         (report.batches, report.build, report.steps, report.batch) = (r.batches, r.build, r.steps, batch);
                         break f;
@@ -386,6 +412,9 @@ impl<'g> GpuSim<'g> {
             }
             let lanes = dev.lanes;
             for (l, &k) in batches[b].iter().enumerate() {
+                if k == PAD_LANE {
+                    continue;
+                }
                 if planes.fault[l] != 0 || planes.done[l] == 0 {
                     flagged.push(k);
                     continue;
@@ -513,6 +542,9 @@ struct Planes {
     counters: Vec<u32>,
 }
 
+/// Sentinel index for dummy Wave32 lobby-alignment padding lanes (`R_RACE_DONE = 1`, skipped at output).
+const PAD_LANE: usize = usize::MAX;
+
 /// `gpu_fault` of a lane whose race could not be packed (no kernel sets this bit).
 const FAULT_NOT_PACKED: u32 = 1 << 31;
 
@@ -548,6 +580,16 @@ fn build_into(
                 for (n, lanes) in chunk.chunks(BatchWriter::BLOCK).enumerate() {
                     let first = c * per + n * BatchWriter::BLOCK;
                     for (j, &k) in lanes.iter().enumerate() {
+                        if k == PAD_LANE {
+                            arena::outside(|| {
+                                let (state, skill) = &mut block[j];
+                                state.clear();
+                                state.resize(layout::STATE_PLANES as usize, 0);
+                                state[layout::R_RACE_DONE.race() as usize] = 1;
+                                skill.clear();
+                            });
+                            continue;
+                        }
                         // SAFETY: the race, its packed state and skills end with the scope; the block's words, the
                         // fixed results and the shared blocks are allocated outside it.
                         let _scope = unsafe { arena::open_scope() };

@@ -1129,23 +1129,33 @@ void skills_update_group(uint owner, int priority, float dt) {
 // branch on program data (term kinds, skill and term counts) is uniform, so the GPU reads it once for the subgroup.
 void skills_first_stage(float dt) {
     uint mine = r_skill_base();
-    uint base = subgroupAllEqual(mine) ? subgroupBroadcastFirst(mine) : mine;
-    skills_begin_at(base);
-    uint n = P(PR_HORSE_COUNT);
-    for (uint i = 0u; i < n; i++) {
-        if (!h_is_finished(i)) skills_update_group(i, 1, dt);
+    for (;;) {
+        uint base = subgroupBroadcastFirst(mine);
+        if (mine == base) {
+            skills_begin_at(base);
+            uint n = P(PR_HORSE_COUNT);
+            for (uint i = 0u; i < n; i++) {
+                if (!h_is_finished(i)) skills_update_group(i, 1, dt);
+            }
+            break;
+        }
     }
 }
 
 void skills_second_stage_from(float dt, uint start_h) {
     uint mine = r_skill_base();
-    uint base = subgroupAllEqual(mine) ? subgroupBroadcastFirst(mine) : mine;
-    skills_begin_at(base);
-    uint n = P(PR_HORSE_COUNT);
-    for (uint i = start_h; i < n; i++) {
-        if (!h_is_finished(i)) {
-            skills_update_group(i, 0, dt);
-            update_random_activate_skill_id_list(i);
+    for (;;) {
+        uint base = subgroupBroadcastFirst(mine);
+        if (mine == base) {
+            skills_begin_at(base);
+            uint n = P(PR_HORSE_COUNT);
+            for (uint i = start_h; i < n; i++) {
+                if (!h_is_finished(i)) {
+                    skills_update_group(i, 0, dt);
+                    update_random_activate_skill_id_list(i);
+                }
+            }
+            break;
         }
     }
 }
