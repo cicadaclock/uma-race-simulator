@@ -103,8 +103,32 @@ pub fn pack(race: &Race) -> LaneState {
     let (rmin, rmax) = (cs.finish_time_min_random_range as f32 * 0.0001, cs.finish_time_max_random_range as f32 * 0.0001);
     s.f32(R_FINISH_TIME_MIN.race(), min);
     s.f32(R_FINISH_TIME_MAX.race(), max);
+    s.f32(R_FINISH_TIME_MIN_RAND.race(), rmin);
+    s.f32(R_FINISH_TIME_MAX_RAND.race(), rmax);
     s.f32(R_FINISH_TIME_CLAMP_LOW.race(), RaceRandom::new(race.info.random_seed).random_float_range(-rmin, rmin) + min);
     s.f32(R_FINISH_TIME_CLAMP_HIGH.race(), RaceRandom::new(race.info.random_seed).random_float_range(-rmax, rmax) + max);
+    {
+        let pc = &race.info.phase_distances;
+        let scd = race.info.course_section_distance;
+        let mut mask = 0u32;
+        for k in 0..BTS_SECTIONS as usize {
+            let d = k as f32 * scd;
+            let ph = if pc.phase_middle_start_distance > d {
+                0
+            } else if pc.phase_end_start_distance > d {
+                1
+            } else if pc.phase_last_start_distance > d {
+                2
+            } else if d >= pc.course_distance {
+                4
+            } else {
+                3
+            };
+            s.i32(R_BTS_PHASE.race_k(k), ph);
+            mask |= 1u32 << (ph as u32);
+        }
+        s.u32(R_BTS_PHASE_MASK.race(), mask);
+    }
     let list = |s: &mut LaneState, len: Field, items: Field, style: usize, v: &[usize]| {
         s.i32(len.race_k(style), v.len() as i32);
         for k in 0..MAX_HORSES as usize {
@@ -221,6 +245,8 @@ pub fn pack(race: &Race) -> LaneState {
         s.bool(H_IS_HP_EMPTY_ON_RACE.horse(h), x.is_hp_empty_on_race);
         s.i32(H_TEMPTATION_COUNT.horse(h), x.ai.temptation.temptation_count);
         s.i32(H_GUTS_ORDER.horse(h), x.guts_order);
+        s.i32(H_WIZ_ORDER.horse(h), x.wiz_order);
+        s.f32(H_DELAY_TIME_SAVED.horse(h), x.delay_time_saved);
         s.i32(H_SKILL_COUNT.horse(h), x.skill_manager.skills.len() as i32);
         s.f32(H_BLOCK_FRONT_ACCUMULATE_TIME.horse(h), x.block_front_accumulate_time);
         s.f32(H_LAST_SPEED.horse(h), x.last_speed);
@@ -295,10 +321,13 @@ fn pack_update_horses(s: &mut LaneState, race: &Race, h: usize) {
     let x = &race.horses[h];
     s.f32(H_RACE_DEFAULT_MIN_SPEED.horse(h), x.race_default_min_speed);
     s.f32(H_BASE_SPEED_ADJUSTED.horse(h), x.base_speed_adjusted);
+    s.f32(H_BASE_STAMINA_ADJUSTED.horse(h), x.base_stamina_adjusted);
     s.f32(H_BASE_POW_ADJUSTED.horse(h), x.base_pow_adjusted);
     s.f32(H_BASE_WIZ_ADJUSTED.horse(h), x.base_wiz_adjusted);
     s.f32(H_BASE_WIZ_ADJUSTED_ALT.horse(h), x.base_wiz_adjusted_alt);
     s.u32(H_WIZ_ALT_MECHANICS.horse(h), x.horse_data.race_param.wiz_alt_mechanics as u32);
+    let rp = x.horse_data.race_param;
+    s.f32(H_CP_BASE_POWER_STAT.horse(h), rp.base_pow + 0.5 * (rp.raw_pow - 1200).max(0) as f32);
     s.f32(H_MULTI_HP_SUB.horse(h), x.ground_modifier_param.multi_hp_sub);
     s.f32(H_PROPER_DISTANCE_COEF_SPEED.horse(h), x.proper_distance_coef_speed);
     s.f32(H_PROPER_DISTANCE_COEF_POW.horse(h), x.proper_distance_coef_pow);
@@ -337,6 +366,9 @@ fn pack_update_horses(s: &mut LaneState, race: &Race, h: usize) {
     let precomp_lane_move_add = crate::sim::util::mathf_pow(perm_pow * p.Skill.LaneMoveAddParam1, p.Skill.LaneMoveAddParam2);
     let precomp_ls_guts_add = crate::sim::util::mathf_pow(perm_guts * p.LastSpurtTargetSpeedGutsCoef1, p.LastSpurtTargetSpeedGutsPow);
     let precomp_pk_wiz_log = crate::sim::util::mathf_log10(perm_wiz_pk * 0.1f32);
+    s.f32(H_TEMPLATE_PERM_GUTS.horse(h), perm_guts);
+    s.f32(H_TEMPLATE_PERM_POW.horse(h), perm_pow);
+    s.f32(H_TEMPLATE_PERM_WIZ_PK.horse(h), perm_wiz_pk);
     s.f32(H_PRECOMP_MIN_SPEED.horse(h), precomp_min_speed);
     s.f32(H_PRECOMP_HP_GUTS.horse(h), precomp_hp_guts);
     s.f32(H_PRECOMP_POW_SQRT.horse(h), precomp_pow_sqrt);
@@ -419,10 +451,15 @@ fn pack_update_horses(s: &mut LaneState, race: &Race, h: usize) {
     assert_eq!(b.section_change_distance.to_bits(), race.info.course_section_distance.to_bits());
     assert_eq!(b.race_base_speed.to_bits(), race.info.base_speed.to_bits());
     s.bool(H_BTS_INITIALIZED.horse(h), b.is_initialized);
+    let mut phase_speed = [0.0f32; 4];
     for (k, e) in b.sections.iter().enumerate() {
-        s.f32(H_BTS_SPEED.horse_k(h, k), e.base_target_speed);
         s.f32(H_BTS_RANDOM.horse_k(h, k), e.base_target_speed_random);
-        s.i32(H_BTS_PHASE.horse_k(h, k), e.phase as i32);
+        if b.is_initialized && (e.phase as usize) < 4 {
+            phase_speed[e.phase as usize] = e.base_target_speed;
+        }
+    }
+    for ph in 0..4 {
+        s.f32(H_BTS_PHASE_SPEED.horse_k(h, ph), phase_speed[ph]);
     }
     let pk = &ai.position_keep;
     assert_eq!(pk.course_distance, race.info.race_course_set.distance);
@@ -793,6 +830,44 @@ fn pack_params_update_horses(w: &mut ParamWords, p: &ParamDefine) {
     w.f32(P_LOT_ACTIVATE_PER_VAL1.param(), p.Skill.LotActivatePerVal1);
     w.f32(P_LOT_ACTIVATE_PER_VAL2.param(), p.Skill.LotActivatePerVal2);
     w.i32(P_ACTIVATE_PER_MIN.param(), p.Skill.ActivatePerMin);
+    w.f32(P_START_DELAY_MAX.param(), p.startDelayMax);
+    w.f32(P_HP_INITIAL_VAL1.param(), p.Hp.HpInitialVal1);
+    for (k, v) in [
+        p.Hp.HpMaxCoefNige,
+        p.Hp.HpMaxCoefSenko,
+        p.Hp.HpMaxCoefSashi,
+        p.Hp.HpMaxCoefOikomi,
+        p.Hp.HpMaxCoefOoNige,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        w.f32(P_HP_MAX_COEF.param_k(k), v);
+    }
+    let bt = &p.BasetTargetSpeed;
+    w.f32(P_BTS_RANDOM_MINUS_VAL1.param(), bt.BaseTargetSpeedRandomMinusVal1);
+    w.f32(P_BTS_RANDOM_MINUS_VAL2.param(), bt.BaseTargetSpeedRandomMinusVal2);
+    w.f32(P_BTS_RANDOM_PLUS_VAL1.param(), bt.BaseTargetSpeedRandomPlusVal1);
+    w.f32(P_BTS_PHASE_END_COEF.param(), bt.PhaseEndBaseTargetSpeedCoef);
+    w.i32(P_BTS_PER_LEN.param(), bt.PhaseBaseTargetSpeedPerArray.len() as i32);
+    w.i32(P_BTS_PER_EX_LEN.param(), bt.PhaseBaseTargetSpeedPerExArray.len() as i32);
+    for k in 0..4 {
+        let e = bt.PhaseBaseTargetSpeedPerArray.get(k);
+        let vals = e.map_or([0.0; 4], |x| [x.Start, x.Middle, x.End, x.Last]);
+        for ph in 0..4 {
+            w.f32(P_BTS_PER.param_k(k * 4 + ph), vals[ph]);
+        }
+    }
+    {
+        let e = bt.PhaseBaseTargetSpeedPerExArray.first();
+        let vals = e.map_or([0.0; 4], |x| [x.Start, x.Middle, x.End, x.Last]);
+        for ph in 0..4 {
+            w.f32(P_BTS_PER.param_k(16 + ph), vals[ph]);
+        }
+    }
+    w.f32(P_TM_START_PER_VAL1.param(), p.Temptation.TemptationStartPerVal1);
+    w.i32(P_TM_LOT_SECTION_MIN.param(), p.Temptation.TemptationLotSectionMin);
+    w.i32(P_TM_LOT_SECTION_MAX.param(), p.Temptation.TemptationLotSectionMax);
 }
 
 fn modifier_flags(m: &SkillParamModifier) -> u32 {

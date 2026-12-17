@@ -56,14 +56,16 @@ float base_target_speed(uint i) {
         k = f64_to_i32(div_rn64_fast(double(d), double(r_course_section_distance())));
         k = k < 0 ? 0 : min(k, int(BTS_SECTIONS) - 1);
     }
-    return h_bts_random(i, uint(k)) + h_bts_speed(i, uint(k));
+    int ph = r_bts_phase(uint(k));
+    float sp = ph >= 0 && ph < 4 ? h_bts_phase_speed(i, uint(ph)) : 0.0;
+    return h_bts_random(i, uint(k)) + sp;
 }
 
 // Base target speed of the first section in `phase`, without the random part.
 float base_target_speed_without_random(uint i, int phase) {
     if (!h_bts_initialized(i)) return r_base_speed();
-    for (uint k = 0u; k < BTS_SECTIONS; k++) {
-        if (h_bts_phase(i, k) == phase) return h_bts_speed(i, k);
+    if (phase >= 0 && phase <= 4 && (r_bts_phase_mask() & (1u << uint(phase))) != 0u) {
+        return phase < 4 ? h_bts_phase_speed(i, uint(phase)) : 0.0;
     }
     return r_base_speed();
 }

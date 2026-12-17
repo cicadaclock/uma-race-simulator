@@ -20,6 +20,8 @@ const int SORT_LANE = 3;
 const int SORT_KEY_TRUNC = 4;
 // target.rs NearHorseByDistance: sort_key ascending by float_compare_to (NaN first).
 const int SORT_KEY_FLOAT = 5;
+// stats.rs apply_order: sort_key descending, approximately-equal by horse index ascending.
+const int SORT_STAT_DESC = 6;
 
 int float_compare_to(float l, float r) {
     if (l < r) return -1;
@@ -77,6 +79,11 @@ int sort_cmp(int a, int b) {
     if (sort_mode == SORT_ORDER) return h_cur_order(uint(a)) - h_cur_order(uint(b));
     if (sort_mode == SORT_KEY_TRUNC) return f32_to_i32((sort_key_at(a) - sort_key_at(b)) * 10000.0);
     if (sort_mode == SORT_KEY_FLOAT) return float_compare_to(sort_key_at(a), sort_key_at(b));
+    if (sort_mode == SORT_STAT_DESC) {
+        float x = sort_key_at(a), y = sort_key_at(b);
+        if (mathf_approximately(x, y)) return a - b;
+        return x > y ? -1 : 1;
+    }
     return (f32_to_i32(h_lane_distance(uint(a))) - f32_to_i32(h_lane_distance(uint(b)))) * 10000;
 }
 

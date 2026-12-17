@@ -115,7 +115,7 @@ uint detail_code(uint s, uint d) { return s * 2u + d; }
 const uint PDF_TIME_INFINITE = 1u << 16, PDF_STATIC_INFINITE = 1u << 17, PDF_NOT_ACTIVATE_SKILL = 1u << 18,
            PDF_OWN_COOL_DOWN = 1u << 19, PDF_EMPTY_ABILITY = 1u << 20;
 const uint PAF_FIXED = 1u << 24, PAF_DEBUFF = 1u << 25, PAF_AA_TYPE = 1u << 28;
-const uint PSF_GENERAL = 1u << 8, PSF_TIME_MINUS_ONE = 1u << 9, PSF_SPECIFIC = 1u << 10;
+const uint PSF_GENERAL = 1u << 8, PSF_TIME_MINUS_ONE = 1u << 9, PSF_SPECIFIC = 1u << 10, PSF_ACTIVATE_LOT = 1u << 11;
 uint pt_kind(uint pt) { return P(pt + PT_META) & 0xffu; }
 uint pt_group(uint pt) { return P(pt + PT_META) >> 16u; }
 bool pd_flag(uint det, uint f) { return (P(det + PD_FLAGS) & f) != 0u; }

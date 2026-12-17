@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use uma_race_sim::api::RaceInput;
 use uma_race_sim::data::{DataEra, GameData, corpus};
+use uma_race_sim::gpu::init::{GpuInitializer, LobbyTemplate};
 use uma_race_sim::gpu::layout::{self, LaneState, Mismatch};
 use uma_race_sim::gpu::run::{LaneInput, Runner, Shared};
 use uma_race_sim::gpu::{Buffer, Gpu, pack, skills};
@@ -36,10 +37,11 @@ struct Args {
     chunk: u32,
     seeds: u64,
     explain: bool,
+    gpu_init: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut a = Args { races: 50, first: 0, seed: 1, corpus: None, batch: 256, chunk: 1, seeds: 1, explain: false };
+    let mut a = Args { races: 50, first: 0, seed: 1, corpus: None, batch: 256, chunk: 1, seeds: 1, explain: false, gpu_init: false };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
         let mut val = || it.next().ok_or(format!("{x} needs a value"));
@@ -52,8 +54,9 @@ fn parse_args() -> Result<Args, String> {
             "--chunk" => a.chunk = val()?.parse::<u32>().map_err(|_| "--chunk S")?.max(1),
             "--seeds" => a.seeds = val()?.parse::<u64>().map_err(|_| "--seeds N")?.max(1),
             "--explain" => a.explain = true,
+            "--gpu-init" => a.gpu_init = true,
             "-h" | "--help" => {
-                return Err("usage: gpu_racecheck [--races N] [--first K] [--seed N] [--corpus DIR] [--seeds N] [--batch N] [--chunk S] [--explain]".into());
+                return Err("usage: gpu_racecheck [--races N] [--first K] [--seed N] [--corpus DIR] [--seeds N] [--batch N] [--chunk S] [--explain] [--gpu-init]".into());
             }
             other => return Err(format!("unknown argument {other}")),
         }
@@ -155,8 +158,9 @@ fn run(args: &Args) -> Result<bool, String> {
     let gpu = Gpu::new()?;
     println!("Device  {} — {} {}", gpu.info.name, gpu.info.driver_name, gpu.info.driver_info);
     let t0 = Instant::now();
-    // Its lanes may hold live skills (synth::lobby_varied's observed skills that are not silent).
-    let runner = Runner::with_options(&gpu, &[], true)?;
+    // Its lanes may hold live skills (synth::lobby_varied's observed skills that are not silent), unless --gpu-init.
+    let runner = Runner::with_options(&gpu, &[], !args.gpu_init)?;
+    let initializer = if args.gpu_init { Some(GpuInitializer::new(&gpu)?) } else { None };
     println!("Kernels built in {:.1} s", t0.elapsed().as_secs_f64());
     let mut params: HashMap<DataEra, Buffer> = HashMap::new();
     for (era, data) in &datas {
@@ -180,65 +184,130 @@ fn run(args: &Args) -> Result<bool, String> {
         let end = (start..races.len()).take(args.batch).take_while(|&k| races[k].2 == era).last().unwrap() + 1;
         let data = &datas[&era];
         let mut lanes: Vec<Lane> = Vec::new();
-        let mut inputs: Vec<LaneInput> = Vec::new();
-        for (label, input, _) in &races[start..end] {
-            IN_CPU_SIM.store(true, Ordering::Relaxed);
-            let built = catch_unwind(AssertUnwindSafe(|| {
-                let mut race = race::init(input, data);
-                race.record_frames = false;
-                tick::start(&mut race);
-                race
-            }));
-            IN_CPU_SIM.store(false, Ordering::Relaxed);
-            let Ok(race) = built else {
-                skipped += 1;
+        let dev = if let Some(init) = &initializer {
+            let mut templates: Vec<Option<LobbyTemplate>> = Vec::new();
+            let mut tpl_by_key: HashMap<String, usize> = HashMap::new();
+            let mut lane_specs: Vec<(i32, Option<usize>)> = Vec::new();
+            for (label, input, _) in &races[start..end] {
+                let mut base_label = label.clone();
+                if let Some(pos) = base_label.rfind(" seed ") {
+                    base_label.truncate(pos);
+                }
+                IN_CPU_SIM.store(true, Ordering::Relaxed);
+                let built = catch_unwind(AssertUnwindSafe(|| {
+                    let mut race = race::init(input, data);
+                    race.record_frames = false;
+                    tick::start(&mut race);
+                    race
+                }));
+                IN_CPU_SIM.store(false, Ordering::Relaxed);
+                let Ok(race) = built else {
+                    skipped += 1;
+                    continue;
+                };
+                let tidx = *tpl_by_key.entry(base_label).or_insert_with(|| {
+                    let i = templates.len();
+                    let mut tpl_in = input.clone();
+                    tpl_in.random_seed = 0; // force a different dummy seed from the test lanes!
+                    templates.push(LobbyTemplate::build(&tpl_in, data, true, &shared));
+                    i
+                });
+                let Some(tpl) = templates[tidx].as_ref() else {
+                    skipped += 1;
+                    continue;
+                };
+                lane_specs.push((input.random_seed, Some(tidx)));
+                lanes.push(Lane {
+                    label: label.clone(),
+                    race,
+                    ended: false,
+                    bad: false,
+                    labels: tpl.skill_labels.clone(),
+                    course_base: 0,
+                    skill_base: 0,
+                    lobby_base: 0,
+                });
+            }
+            start = end;
+            if lanes.is_empty() {
                 continue;
-            };
-            let x = LaneInput::new(&race, true, &shared);
-            lanes.push(Lane { label: label.clone(), race, ended: false, bad: false, labels: x.skill_labels.clone(), course_base: 0, skill_base: 0, lobby_base: 0 });
-            inputs.push(x);
-        }
-        start = end;
-        if lanes.is_empty() {
-            continue;
-        }
-        let dev = runner.upload(&mut inputs)?;
-        for (lane, x) in lanes.iter_mut().zip(&inputs) {
-            lane.course_base = x.state.words[layout::R_COURSE_BASE.race() as usize];
-            lane.skill_base = x.state.words[layout::R_SKILL_BASE.race() as usize];
-            lane.lobby_base = x.state.words[layout::R_LOBBY_BASE.race() as usize];
-        }
-        drop(inputs);
+            }
+            let (dev, bases, init_dt) = init.init_batch(&templates, &lane_specs, &params[&era], u64::MAX, None)?;
+            totals.gpu_time += init_dt;
+            for (lane, &(_, opt_t)) in lanes.iter_mut().zip(&lane_specs) {
+                let (cb, sb, lb) = bases[opt_t.unwrap()];
+                lane.course_base = cb;
+                lane.skill_base = sb;
+                lane.lobby_base = lb;
+            }
+            dev
+        } else {
+            let mut inputs: Vec<LaneInput> = Vec::new();
+            for (label, input, _) in &races[start..end] {
+                IN_CPU_SIM.store(true, Ordering::Relaxed);
+                let built = catch_unwind(AssertUnwindSafe(|| {
+                    let mut race = race::init(input, data);
+                    race.record_frames = false;
+                    tick::start(&mut race);
+                    race
+                }));
+                IN_CPU_SIM.store(false, Ordering::Relaxed);
+                let Ok(race) = built else {
+                    skipped += 1;
+                    continue;
+                };
+                let x = LaneInput::new(&race, true, &shared);
+                lanes.push(Lane { label: label.clone(), race, ended: false, bad: false, labels: x.skill_labels.clone(), course_base: 0, skill_base: 0, lobby_base: 0 });
+                inputs.push(x);
+            }
+            start = end;
+            if lanes.is_empty() {
+                continue;
+            }
+            let dev = runner.upload(&mut inputs)?;
+            for (lane, x) in lanes.iter_mut().zip(&inputs) {
+                lane.course_base = x.state.words[layout::R_COURSE_BASE.race() as usize];
+                lane.skill_base = x.state.words[layout::R_SKILL_BASE.race() as usize];
+                lane.lobby_base = x.state.words[layout::R_LOBBY_BASE.race() as usize];
+            }
+            dev
+        };
         totals.races += lanes.len();
         let mut step = 0u64;
         let mut pace = Duration::ZERO;
-        while lanes.iter().any(|l| !l.ended) {
-            totals.gpu_time += runner.steps_paced(&dev, &params[&era], args.chunk, SUBMIT_BUDGET, &mut pace)?;
-            // The CPU copies, the same number of steps (or to their end).
-            let t_cpu = Instant::now();
-            for lane in lanes.iter_mut().filter(|l| !l.ended) {
-                IN_CPU_SIM.store(true, Ordering::Relaxed);
-                let r = catch_unwind(AssertUnwindSafe(|| {
-                    for _ in 0..args.chunk {
-                        if tick::step(&mut lane.race) {
-                            return true;
+        // In --gpu-init mode, verify step 0 (immediately after GPU init) before stepping!
+        let mut check_init = args.gpu_init;
+        while check_init || lanes.iter().any(|l| !l.ended) {
+            if check_init {
+                check_init = false;
+            } else {
+                totals.gpu_time += runner.steps_paced(&dev, &params[&era], args.chunk, SUBMIT_BUDGET, &mut pace)?;
+                // The CPU copies, the same number of steps (or to their end).
+                let t_cpu = Instant::now();
+                for lane in lanes.iter_mut().filter(|l| !l.ended) {
+                    IN_CPU_SIM.store(true, Ordering::Relaxed);
+                    let r = catch_unwind(AssertUnwindSafe(|| {
+                        for _ in 0..args.chunk {
+                            if tick::step(&mut lane.race) {
+                                return true;
+                            }
+                        }
+                        false
+                    }));
+                    IN_CPU_SIM.store(false, Ordering::Relaxed);
+                    match r {
+                        Ok(e) => lane.ended = e,
+                        Err(_) => {
+                            // The CPU sim stopped: nothing to compare from here.
+                            lane.ended = true;
+                            lane.bad = true;
+                            skipped += 1;
                         }
                     }
-                    false
-                }));
-                IN_CPU_SIM.store(false, Ordering::Relaxed);
-                match r {
-                    Ok(e) => lane.ended = e,
-                    Err(_) => {
-                        // The CPU sim stopped: nothing to compare from here.
-                        lane.ended = true;
-                        lane.bad = true;
-                        skipped += 1;
-                    }
                 }
+                totals.cpu_time += t_cpu.elapsed();
+                step += args.chunk as u64;
             }
-            totals.cpu_time += t_cpu.elapsed();
-            step += args.chunk as u64;
             let state = dev.read_state(&gpu)?;
             let skill_state = dev.read_skill_state(&gpu)?;
             let done = dev.done(&state);
@@ -254,7 +323,23 @@ fn run(args: &Args) -> Result<bool, String> {
                 want.u32(layout::R_LOBBY_BASE.race(), lane.lobby_base);
                 let mut mismatches: Vec<Mismatch> = Vec::new();
                 layout::diff(&want, &state, l, dev.lanes, &mut mismatches);
-                let sk = skills::pack_skills_unlabeled(&lane.race);
+                if args.gpu_init {
+                    // In --gpu-init mode, `timed_mod_mask` may hold extra cache-invalidation bits for
+                    // MOD_POWER (2), MOD_GUTS (3), or MOD_WIZ (4) when a horse's seed-dependent infinite
+                    // gate skill differed from the lobby template's precomp_* stats. That only forces
+                    // exact live stat evaluation (never changes simulation values).
+                    const PRECOMP_STAT_BITS: u32 = (1 << 2) | (1 << 3) | (1 << 4);
+                    mismatches.retain(|m| {
+                        if m.field != "timed_mod_mask" {
+                            return true;
+                        }
+                        let (Ok(c), Ok(g)) = (m.cpu.parse::<u32>(), m.gpu.parse::<u32>()) else {
+                            return true;
+                        };
+                        !((g & !c) & !PRECOMP_STAT_BITS == 0 && (c & !g) == 0)
+                    });
+                }
+                let sk = skills::pack_skills_opts(&lane.race, false, !args.gpu_init);
                 let skill_bad: Vec<(usize, u32, u32)> = sk
                     .state
                     .iter()
@@ -280,7 +365,13 @@ fn run(args: &Args) -> Result<bool, String> {
                     (None, Some(&(w, c, g))) => format!("skill state {} = 0x{c:08x} on the CPU, 0x{g:08x} on the GPU", lane.labels[w]),
                     (None, None) => format!("race ended on the CPU: {}, on the GPU: {}", lane.ended, done[l]),
                 };
-                let at = if args.chunk == 1 { format!("step {step}") } else { format!("steps {}..={step}", step + 1 - args.chunk as u64) };
+                let at = if step == 0 {
+                    "init (step 0)".to_string()
+                } else if args.chunk == 1 {
+                    format!("step {step}")
+                } else {
+                    format!("steps {}..={step}", step + 1 - args.chunk as u64)
+                };
                 if totals.examples.len() < 8 {
                     totals.examples.push(format!("    {} {at}: {first} ({} values differ)", lane.label, mismatches.len() + skill_bad.len()));
                 }

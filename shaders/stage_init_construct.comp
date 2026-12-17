@@ -1,0 +1,207 @@
+#version 460
+// GPU-side race construction (race::init RNG draws + template clone). One race per invocation.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
+#define STATE_BINDING 0
+#define PARAMS_BINDING 1
+#define NET_RANDOM_IN_STATE
+#define NET_RANDOM_SKILL_STREAMS
+#include "exact.glsl"
+#include "race_state.glsl"
+#include "net_random.glsl"
+#include "skill_layout.glsl"
+#include "skill_state.glsl"
+
+layout(std430, binding = 6) restrict readonly buffer InitData { uint init_buf[]; };
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Push { uint lanes; float dt; } pc;
+
+const uint INIT_OP_END = 0u;
+const uint INIT_OP_STREAM_BEGIN = 1u;
+const uint INIT_OP_STREAM_END = 2u;
+const uint INIT_OP_RANDOM_LOT = 3u;
+const uint INIT_OP_ACCUM_TIME_RANDOM = 4u;
+const uint INIT_OP_WINDOW = 5u;
+const uint INIT_OP_PICK_WINDOW = 6u;
+const uint INIT_OP_PICK_SPAN = 7u;
+const uint INIT_OP_ALL_CORNER = 8u;
+const uint INIT_OP_FORCE_IN_MOVE = 9u;
+
+void run_init_tape(uint base, int seed) {
+    skills_begin_at(base);
+    uint ip = P(PR_INIT);
+    if (ip == 0u) return;
+    rng_stream = NO_RNG_STREAM;
+    for (;;) {
+        uint op = P(ip++);
+        if (op == INIT_OP_END) break;
+        if (op == INIT_OP_STREAM_BEGIN) {
+            uint sid = P(ip++);
+            uint off = P(ip++);
+            uint mixed = (uint(seed) * 0x9E3779B1u) ^ (sid * 0x85EBCA77u);
+            rng_stream = off;
+            net_random_init(0u, int(mixed & 0x7fffffffu));
+        } else if (op == INIT_OP_STREAM_END) {
+            rng_stream = NO_RNG_STREAM;
+        } else if (op == INIT_OP_RANDOM_LOT) {
+            uint st_off = P(ip++);
+            int rh = Pi(ip++);
+            Ssetb(st_off + 1u, race_random_int(0u, 100) < rh);
+        } else if (op == INIT_OP_ACCUM_TIME_RANDOM) {
+            uint st_off = P(ip++);
+            int rh = Pi(ip++);
+            Sseti(st_off + 1u, race_random_int(0u, rh));
+        } else if (op == INIT_OP_WINDOW) {
+            uint st_off = P(ip++);
+            float lo = Pf(ip++);
+            float hi = Pf(ip++);
+            float s = race_random_float_range(0u, lo, hi);
+            Ssetf(st_off + 1u, s);
+            Ssetf(st_off + 2u, s + 10.0);
+        } else if (op == INIT_OP_PICK_WINDOW) {
+            uint st_off = P(ip++);
+            uint n = P(ip++);
+            int idx = race_random_int(0u, int(n));
+            float lo = Pf(ip + 2u * uint(idx));
+            float hi = Pf(ip + 2u * uint(idx) + 1u);
+            ip += 2u * n;
+            float s = race_random_float_range(0u, lo, hi);
+            Ssetf(st_off + 1u, s);
+            Ssetf(st_off + 2u, s + 10.0);
+        } else if (op == INIT_OP_PICK_SPAN) {
+            uint st_off = P(ip++);
+            uint n = P(ip++);
+            int idx = race_random_int(0u, int(n));
+            Ssetf(st_off + 1u, Pf(ip + 2u * uint(idx)));
+            Ssetf(st_off + 2u, Pf(ip + 2u * uint(idx) + 1u));
+            ip += 2u * n;
+        } else if (op == INIT_OP_ALL_CORNER) {
+            uint st_off = P(ip++);
+            uint n = P(ip++);
+            if (n > 32u) {
+                set_r_gpu_fault(r_gpu_fault() | FAULT_SKILLS);
+                ip += 2u * n;
+            } else {
+                float c_lo[32], c_hi[32];
+                uint len = n;
+                for (uint k = 0u; k < n; k++) {
+                    c_lo[k] = Pf(ip + 2u * k);
+                    c_hi[k] = Pf(ip + 2u * k + 1u);
+                }
+                ip += 2u * n;
+                float out_lo[4], out_hi[4];
+                uint out_n = 0u;
+                for (uint iter = 0u; iter < 4u; iter++) {
+                    if (len == 0u) break;
+                    uint idx = uint(race_random_int_range(0u, 0, int(len)));
+                    float c_start = c_lo[idx], c_end = c_hi[idx];
+                    float hi = (c_end - 10.0 < c_start) ? c_start : (c_end - 10.0);
+                    float s = race_random_float_range(0u, c_start, hi);
+                    float ret_max = s + 10.0;
+                    out_lo[out_n] = s;
+                    out_hi[out_n] = ret_max;
+                    out_n++;
+                    for (uint j = out_n - 1u; j > 0u; j--) {
+                        if (out_lo[j] < out_lo[j - 1u]) {
+                            float tl = out_lo[j], th = out_hi[j];
+                            out_lo[j] = out_lo[j - 1u];
+                            out_hi[j] = out_hi[j - 1u];
+                            out_lo[j - 1u] = tl;
+                            out_hi[j - 1u] = th;
+                        } else {
+                            break;
+                        }
+                    }
+                    float c_start_now;
+                    if (c_end - ret_max >= 10.0) {
+                        c_lo[idx] = ret_max;
+                        c_start_now = ret_max;
+                    } else {
+                        for (uint j = idx; j + 1u < len; j++) {
+                            c_lo[j] = c_lo[j + 1u];
+                            c_hi[j] = c_hi[j + 1u];
+                        }
+                        len--;
+                        c_start_now = c_start;
+                    }
+                    uint w = 0u;
+                    for (uint j = 0u; j < len; j++) {
+                        if (!(c_start_now > c_lo[j])) {
+                            c_lo[w] = c_lo[j];
+                            c_hi[w] = c_hi[j];
+                            w++;
+                        }
+                    }
+                    len = w;
+                }
+                Sseti(st_off + 1u, int(out_n));
+                Ssetb(st_off + 2u, true);
+                for (uint k = 0u; k < 4u; k++) {
+                    Ssetf(st_off + 3u + 2u * k, k < out_n ? out_lo[k] : 0.0);
+                    Ssetf(st_off + 4u + 2u * k, k < out_n ? out_hi[k] : 0.0);
+                }
+            }
+        } else if (op == INIT_OP_FORCE_IN_MOVE) {
+            uint h = P(ip++);
+            float lo = Pf(ip++);
+            float hi = Pf(ip++);
+            float a = Pf(ip++);
+            set_h_force_in_move_add(h, race_random_float_range(0u, lo, hi) + a);
+        } else {
+            set_r_gpu_fault(r_gpu_fault() | FAULT_SKILLS);
+            break;
+        }
+    }
+    rng_stream = NO_RNG_STREAM;
+}
+
+void main() {
+    st_lane = gl_GlobalInvocationID.x;
+    if (st_lane >= pc.lanes) return;
+    st_lanes = pc.lanes;
+    uint state_words = init_buf[0];
+    uint skill_words = init_buf[1];
+    uint meta_off = init_buf[2];
+    uint templates_off = init_buf[3];
+    int seed = int(init_buf[meta_off + 2u * st_lane]);
+    uint tidx = init_buf[meta_off + 2u * st_lane + 1u];
+    if (tidx == 0xffffffffu) {
+        set_r_race_done(true);
+        set_r_gpu_fault(0u);
+        return;
+    }
+    uint td = templates_off + 6u * tidx;
+    uint st_off = init_buf[td + 0u];
+    uint sk_off = init_buf[td + 1u];
+    uint sk_len = init_buf[td + 2u];
+    uint cb = init_buf[td + 3u];
+    uint sb = init_buf[td + 4u];
+    uint lb = init_buf[td + 5u];
+    for (uint p = 0u; p < state_words; p++) st_set(p, init_buf[st_off + p]);
+    set_r_course_base(cb);
+    set_r_skill_base(sb);
+    set_r_lobby_base(lb);
+    lob_base = lb;
+    for (uint w = 0u; w < sk_len; w++) sks[w * st_lanes + st_lane] = init_buf[sk_off + w];
+    for (uint w = sk_len; w < skill_words; w++) sks[w * st_lanes + st_lane] = 0u;
+    // Finish time clamps (each takes the first draw of a fresh RaceRandom(seed)).
+    float rmin = r_finish_time_min_rand(), rmax = r_finish_time_max_rand();
+    net_random_init(0u, seed);
+    set_r_finish_time_clamp_low(race_random_float_range(0u, -rmin, rmin) + r_finish_time_min());
+    net_random_init(0u, seed);
+    set_r_finish_time_clamp_high(race_random_float_range(0u, -rmax, rmax) + r_finish_time_max());
+    // Seed race.rng and replay race::init draw tape (scalarized per distinct skill program in subgroup).
+    net_random_init(0u, seed);
+    for (;;) {
+        uint base = subgroupBroadcastFirst(sb);
+        if (sb == base) {
+            run_init_tape(base, seed);
+            break;
+        }
+    }
+    if (exact_unsettled) set_r_gpu_fault(r_gpu_fault() | FAULT_EXACT);
+    if (skills_out_of_range) set_r_gpu_fault(r_gpu_fault() | FAULT_SKILLS);
+}

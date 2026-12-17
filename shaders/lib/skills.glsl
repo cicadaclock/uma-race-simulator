@@ -1162,4 +1162,72 @@ void skills_second_stage_from(float dt, uint start_h) {
 
 void skills_second_stage(float dt) { skills_second_stage_from(dt, 0u); }
 
+// Pre-race skill lot + gate check (field::init_before_start: lot_activate_skill, then prio 1, then prio 0).
+// Gate check evaluates every detail with dt = 0, no cooldown, no break, and re-checks already-activated details;
+// then refreshes every skill's sleep distance and per-group min_sleep.
+void skills_gate_stage() {
+    uint mine = r_skill_base();
+    for (;;) {
+        uint base = subgroupBroadcastFirst(mine);
+        if (mine == base) {
+            skills_begin_at(base);
+            uint n = P(PR_HORSE_COUNT);
+            // 1. lot_activate_skill
+            float v1 = p_lot_activate_per_val1(), v2 = p_lot_activate_per_val2(), mn = float(p_activate_per_min());
+            for (uint i = 0u; i < n; i++) {
+                float wiz = Pf(ph(i) + PH_BASE_WIZ_SKILLS);
+                float thr = float(double(v1) - div_rn64(double(v2), double(wiz)));
+                if (mn > thr) thr = mn;
+                uint ns = skill_count(i);
+                for (uint s = 0u; s < ns; s++) {
+                    uint sp = ps(i, s);
+                    bool enable = true;
+                    if ((P(sp + PS_META) & PSF_ACTIVATE_LOT) != 0u) {
+                        rng_stream = P(sp + PS_OWN_RNG);
+                        float r = race_random_float(0u, 100.0);
+                        rng_stream = NO_RNG_STREAM;
+                        enable = r < thr;
+                    }
+                    Ssetb(P(sp + PS_STATE) + 1u, enable);
+                }
+            }
+            // 2. Gate check: priority 1 for all horses, then priority 0 for all horses.
+            for (uint pass = 0u; pass < 2u; pass++) {
+                uint list_field = pass == 0u ? PH_PRIO1 : PH_PRIO0;
+                uint count_field = pass == 0u ? PH_PRIO1_COUNT : PH_PRIO0_COUNT;
+                for (uint i = 0u; i < n; i++) {
+                    uint list = P(ph(i) + list_field);
+                    uint cnt = P(ph(i) + count_field);
+                    int phase = h_phase(i);
+                    float dist = h_distance(i);
+                    for (uint k = 0u; k < cnt; k++) {
+                        uint s = P(list + k);
+                        uint sp = ps(i, s);
+                        bool enable = Sb(P(sp + PS_STATE) + 1u);
+                        rng_stream = P(sp + PS_OWN_RNG);
+                        for (uint d = 0u; d < 2u; d++) {
+                            if (d == 1u && !detail_live(pd(i, s, 1u))) continue;
+                            bool dummy_dirty = false;
+                            if ((enable || detail_is_reserved(i, s, d))
+                                && detail_update_trigger_and_activate(i, s, d, 0.0, false, false, false, 0, 0.0, phase, dist, dummy_dirty)) {
+                                add_prev_activate_detail(i, s, d);
+                            }
+                        }
+                        rng_stream = NO_RNG_STREAM;
+                    }
+                }
+            }
+            // 3. Refresh sleep distances & min_sleep for all horses.
+            for (uint i = 0u; i < n; i++) {
+                uint ns = skill_count(i);
+                for (uint s = 0u; s < ns; s++) skill_refresh_sleep(i, s);
+                uint at = ph(i);
+                skill_refresh_min_sleep(P(at + PH_PRIO1_SLEEP), P(at + PH_PRIO1_COUNT));
+                skill_refresh_min_sleep(P(at + PH_PRIO0_SLEEP), P(at + PH_PRIO0_COUNT));
+            }
+            break;
+        }
+    }
+}
+
 #endif

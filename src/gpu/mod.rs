@@ -11,6 +11,7 @@
 
 pub mod context;
 mod exact_ref;
+pub mod init;
 pub mod layout;
 pub mod pack;
 pub mod run;

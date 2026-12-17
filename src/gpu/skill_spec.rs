@@ -196,6 +196,8 @@ pub const RECORDS: &[(&str, &[&str])] = &[
             "final_corner_from",
             "final_corner_mid",
             "final_corner_end",
+            // program offset of the InitProgram construct tape (0 when unused)
+            "init",
         ],
     ),
     // Program: a horse.

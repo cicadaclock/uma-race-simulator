@@ -1,0 +1,151 @@
+#version 460
+// GPU-side field::init_before_start remainder: conserve_power, calc_delay_time, recalc_params (BTS + guts/wiz order),
+// lot_temptation, update_world_transform_by_distance, and prepare for first_frame (dt = 0).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
+#define STATE_BINDING 0
+#define PARAMS_BINDING 1
+#define COURSE_BINDING 2
+#define NET_RANDOM_IN_STATE
+#define SORT_SCRATCH 0u
+#include "exact.glsl"
+#include "race_state.glsl"
+#include "net_random.glsl"
+#include "sort.glsl"
+#include "modifiers.glsl"
+#include "queries.glsl"
+#include "stats.glsl"
+#include "transcend.glsl"
+#include "course_path.glsl"
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Push { uint lanes; float dt; } pc;
+
+void init_conserve_power(uint i) {
+    float pstat = h_cp_base_power_stat(i) + apply_modifier(i, MOD_POWER, 0.0);
+    set_h_cp_power_stat(i, pstat);
+    set_h_cp_active(i, pstat > 1200.0 && !r_pre_2026_07());
+    set_h_conserve_activity_coef(i, 1.0);
+}
+
+void init_delay_time(uint i, float mx) {
+    float scale = apply_modifier(i, MOD_START_DELAY_SCALE, 1.0);
+    float fix = apply_modifier(i, MOD_START_DELAY_FIX, 0.0);
+    float d = (fix > 0.0 ? fix : race_random_float(0u, mx)) * scale;
+    set_h_delay_time(i, d);
+    set_h_delay_time_saved(i, d);
+    set_h_is_good_start(i, d < mx * 0.2);
+    set_h_is_bad_start(i, d > mx * 0.8);
+}
+
+void init_recalc_horse(uint i) {
+    // 1. max_hp & hp
+    float st = stat_stamina(i);
+    int style = h_running_style(i), ex = h_running_style_ex(i);
+    float coef = 1.0;
+    if (ex == 1) coef = p_hp_max_coef(4u);
+    else if (style >= 1 && style <= 4) coef = p_hp_max_coef(uint(style - 1));
+    float max_hp = float((double(st) * double(p_hp_initial_val1())) * double(coef) + double(r_course_distance()));
+    set_h_max_hp(i, max_hp);
+    set_h_hp(i, max_hp);
+    // 2. min_speed & last_speed
+    if (h_is_finished(i)) {
+        set_h_min_speed(i, 5.0);
+    } else if (h_is_start_dash(i)) {
+        set_h_min_speed(i, p_start_speed());
+    } else {
+        float ms = float(double(sqrt_rn32(stat_guts(i) * p_min_speed_guts_coef_sqrt())) * double(p_min_speed_guts_coef())
+                         + double(h_race_default_min_speed(i)));
+        int fb = h_block_horse(i);
+        if (fb >= 0) ms = mathf_min(ms, h_min_speed(uint(fb)));
+        set_h_min_speed(i, ms);
+    }
+    set_h_last_speed(i, mathf_max(p_start_speed(), h_min_speed(i)));
+    // 3. calc_base_target_speed (24 RNG draws)
+    int per_base = -1;
+    if (ex == 1) {
+        if (0 < p_bts_per_ex_len()) per_base = 16;
+    } else {
+        int idx = int(uint(style - 1) & 0xffu);
+        if (idx < p_bts_per_len() && idx < 4) per_base = idx * 4;
+    }
+    if (per_base >= 0) {
+        float wiz = stat_wiz_for(i, WIZ_SECTIONS);
+        float spd = stat_speed(i);
+        double l = double(mathf_log10(wiz * 0.1));
+        float minus = float(l * div_rn64(double(wiz), double(p_bts_random_minus_val2())) + double(p_bts_random_minus_val1()));
+        float plus = float(l * div_rn64(double(wiz), double(p_bts_random_plus_val1())));
+        float phase_end_add = float(double(sqrt_rn32(spd * p_bts_phase_end_coef())) * double(h_proper_distance_coef_speed(i))
+                                    * double(p_add_speed_param_coef()));
+        double c01 = double(uintBitsToFloat(0x3c23d70au));
+        double dbase = double(r_base_speed());
+        uint pmask = r_bts_phase_mask();
+        for (uint ph = 0u; ph < 4u; ph++) {
+            if ((pmask & (1u << ph)) != 0u) {
+                float pct = p_bts_per(uint(per_base) + ph);
+                float add = ph >= 2u ? phase_end_add : 0.0;
+                set_h_bts_phase_speed(i, ph, float(double(pct) * c01 * dbase + double(add)));
+            } else {
+                set_h_bts_phase_speed(i, ph, 0.0);
+            }
+        }
+        for (uint k = 0u; k < BTS_SECTIONS; k++) {
+            float r = race_random_float_range(0u, minus, plus);
+            set_h_bts_random(i, k, float(double(r) * c01 * dbase));
+        }
+        set_h_bts_initialized(i, true);
+    }
+    set_h_is_param_initialized(i, true);
+}
+
+void init_lot_temptation(uint i) {
+    float w = stat_wiz_for(i, WIZ_RUSHED);
+    float x = mathf_pow2(float(double(w) * double(uintBitsToFloat(0x3dcccccdu)) + 1.0lf));
+    float per = mathf_pow2(div_rn32(p_tm_start_per_val1(), mathf_log10(x)));
+    per = apply_modifier(i, MOD_TEMPTATION_PER, per);
+    int r = race_random_int(0u, 100);
+    if (per > float(r)) {
+        set_h_tm_start_enable(i, true);
+        set_h_tm_start_section(i, race_random_int_range(0u, p_tm_lot_section_min(), p_tm_lot_section_max() + 1));
+    }
+}
+
+void main() {
+    st_lane = gl_GlobalInvocationID.x;
+    if (st_lane >= pc.lanes) return;
+    st_lanes = pc.lanes;
+    if (r_race_done()) return;
+    lob_begin();
+    int n = r_num_horses();
+    for (uint i = 0u; i < uint(n); i++) init_conserve_power(i);
+    float delay_max = p_start_delay_max();
+    for (uint i = 0u; i < uint(n); i++) init_delay_time(i, delay_max);
+    for (uint i = 0u; i < uint(n); i++) init_recalc_horse(i);
+    // calc_guts_order & calc_wiz_order
+    sort_mode = SORT_STAT_DESC;
+    for (int i = 0; i < n; i++) {
+        sort_h_put(i, i);
+        sort_key_put(i, stat_guts(uint(i)));
+    }
+    if (!intro_sort(n)) set_r_gpu_fault(r_gpu_fault() | 64u);
+    for (int rank = 0; rank < n; rank++) set_h_guts_order(uint(sort_h_at(rank)), rank);
+    for (int i = 0; i < n; i++) {
+        sort_h_put(i, i);
+        sort_key_put(i, stat_wiz(uint(i)));
+    }
+    if (!intro_sort(n)) set_r_gpu_fault(r_gpu_fault() | 64u);
+    for (int rank = 0; rank < n; rank++) set_h_wiz_order(uint(sort_h_at(rank)), rank);
+    for (uint i = 0u; i < uint(n); i++) set_h_last_self_speed(i, h_last_speed(i));
+    for (uint i = 0u; i < uint(n); i++) init_lot_temptation(i);
+    for (uint i = 0u; i < uint(n); i++) {
+        vec3 wp = world_position(h_distance(i), h_lane_distance(i));
+        set_h_position(i, 0u, wp.x);
+        set_h_position(i, 1u, wp.y);
+        set_h_position(i, 2u, wp.z);
+        set_h_is_complete_first_update(i, false);
+    }
+    if (transcend_fault) set_r_gpu_fault(r_gpu_fault() | 32u);
+    if (exact_unsettled) set_r_gpu_fault(r_gpu_fault() | FAULT_EXACT);
+}

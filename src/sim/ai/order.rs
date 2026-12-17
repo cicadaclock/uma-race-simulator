@@ -163,6 +163,7 @@ pub fn order_change_counter_update(race: &mut Race, i: usize, is_up: bool, dt: f
             return;
         }
         counter.count_target_cool_down[target] = counter.count_cool_down_time;
+        counter.expire_step[target] = step.saturating_add(counter.cd_steps);
     }
     counter.is_order_change_per_frame = true;
     match phase {

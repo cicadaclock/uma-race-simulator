@@ -12,7 +12,7 @@ include!(concat!(env!("OUT_DIR"), "/skill_gen.rs"));
 use crate::sim::race::Race;
 use crate::sim::skill::ability::SkillAbilityAdditionalActivate;
 use crate::sim::skill::trigger::kind::SkillTriggerKind as K;
-use crate::sim::skill::trigger::window::{DistanceInit, calc_final_corner_distance};
+use crate::sim::skill::trigger::window::{DistanceInit, calc_corner_distance, calc_final_corner_distance};
 use crate::sim::skill::trigger::{NO_SENTINEL, SkillTrigger, SkillTriggerCollection, corner_from, final_corner_from, fixed_truth};
 use crate::sim::skill::{SkillDetailRef, tag_ids, value};
 
@@ -45,6 +45,19 @@ pub const LIVE_SLOT_WORDS: usize = 512;
 const PSF_GENERAL: u32 = 1 << 8;
 const PSF_TIME_MINUS_ONE: u32 = 1 << 9;
 const PSF_SPECIFIC: u32 = 1 << 10;
+const PSF_ACTIVATE_LOT: u32 = 1 << 11;
+
+/// Opcodes for the `PR_INIT` construct tape (interpreted by `stage_init_construct.comp`).
+pub const INIT_OP_END: u32 = 0;
+pub const INIT_OP_STREAM_BEGIN: u32 = 1;
+pub const INIT_OP_STREAM_END: u32 = 2;
+pub const INIT_OP_RANDOM_LOT: u32 = 3;
+pub const INIT_OP_ACCUM_TIME_RANDOM: u32 = 4;
+pub const INIT_OP_WINDOW: u32 = 5;
+pub const INIT_OP_PICK_WINDOW: u32 = 6;
+pub const INIT_OP_PICK_SPAN: u32 = 7;
+pub const INIT_OP_ALL_CORNER: u32 = 8;
+pub const INIT_OP_FORCE_IN_MOVE: u32 = 9;
 const PDF_TIME_INFINITE: u32 = 1 << 16;
 const PDF_STATIC_INFINITE: u32 = 1 << 17;
 const PDF_NOT_ACTIVATE_SKILL: u32 = 1 << 18;
@@ -76,6 +89,8 @@ struct B {
     /// The race has a live skill (PR_FLAG_LIVE): observation words go in the state.
     live_layout: bool,
     zero_pd: u32,
+    /// When `Some`, records `race::init` RNG draw opcodes in exact creation order for GPU init.
+    init_ops: Option<Vec<u32>>,
 }
 
 impl B {
@@ -358,30 +373,176 @@ fn pack_collection(race: &Race, owner: usize, b: &mut B, arena: &[SkillTrigger],
         b.pw(r + PT_RH, t.value_rh as u32);
         b.pw(r + PT_STATE, st);
         b.pw(r + PT_P0, p);
+        if let Some(ops) = &mut b.init_ops {
+            emit_init_term(race, t, st, ops);
+        }
     }
     (first, len, 1 | (any_empty_group as u32) << 1 | (has_lot_other as u32) << 2)
 }
 
+fn phase_window_bounds(race: &Race, phase: i32) -> (f32, f32) {
+    let pc = &race.info.phase_distances;
+    match phase {
+        0 => (0.0, pc.phase_middle_start_distance),
+        1 => (pc.phase_middle_start_distance, pc.phase_end_start_distance),
+        2 => (pc.phase_end_start_distance, pc.phase_last_start_distance),
+        3 => (pc.phase_last_start_distance, pc.course_distance),
+        4 => (pc.course_distance, f32::MAX),
+        _ => (0.0, 0.0),
+    }
+}
+
+fn clamp_window_hi(lo: f32, max: f32) -> f32 {
+    let hi = max - 10.0;
+    if lo > hi { lo } else { hi }
+}
+
+/// Appends the exact `race::init` RNG draw opcode for trigger `t` (writing into `st`) to `ops`.
+fn emit_init_term(race: &Race, t: &SkillTrigger, st: u32, ops: &mut Vec<u32>) {
+    match &t.kind {
+        K::RandomLot(_) => {
+            ops.extend([INIT_OP_RANDOM_LOT, st, t.value_rh as u32]);
+        }
+        K::RaceAccumulateTimeRandom(_) => {
+            ops.extend([INIT_OP_ACCUM_TIME_RANDOM, st, t.value_rh as u32]);
+        }
+        K::Distance(init, _) => {
+            use DistanceInit::*;
+            let rh = t.value_rh;
+            match *init {
+                UpSlopeRandom | DownSlopeRandom => {
+                    let want = if *init == UpSlopeRandom {
+                        crate::sim::defs::SlopeType::Up
+                    } else {
+                        crate::sim::defs::SlopeType::Down
+                    };
+                    let arr: Vec<(f32, f32)> = race
+                        .course
+                        .slopes
+                        .iter()
+                        .filter(|s| s.slope_type == want)
+                        .map(|s| (s.start_distance, clamp_window_hi(s.start_distance, s.end_distance)))
+                        .collect();
+                    if !arr.is_empty() {
+                        ops.extend([INIT_OP_PICK_WINDOW, st, arr.len() as u32]);
+                        for (lo, hi) in arr {
+                            ops.extend([f(lo), f(hi)]);
+                        }
+                    }
+                }
+                FurlongRandom => {
+                    let lo = rh as f32 * 200.0;
+                    let hi = clamp_window_hi(lo, (rh + 1) as f32 * 200.0);
+                    ops.extend([INIT_OP_WINDOW, st, f(lo), f(hi)]);
+                }
+                AllPhaseRandom => {
+                    ops.extend([INIT_OP_PICK_WINDOW, st, 3]);
+                    for ph in 0..3 {
+                        let (lo, hi) = phase_window_bounds(race, ph);
+                        ops.extend([f(lo), f(clamp_window_hi(lo, hi))]);
+                    }
+                }
+                DistanceRateAfterRandom => {
+                    let d = race.info.race_course_set.distance as f32;
+                    let lo = rh as f32 / 100.0 * d;
+                    let hi = clamp_window_hi(lo, d);
+                    ops.extend([INIT_OP_WINDOW, st, f(lo), f(hi)]);
+                }
+                StraightRandom => {
+                    if !race.course.straights.is_empty() {
+                        ops.extend([INIT_OP_PICK_WINDOW, st, race.course.straights.len() as u32]);
+                        for s in &race.course.straights {
+                            ops.extend([f(s.start_distance), f(clamp_window_hi(s.start_distance, s.end_distance))]);
+                        }
+                    }
+                }
+                WhileInStraightRandom => {
+                    if !race.course.straights.is_empty() {
+                        ops.extend([INIT_OP_PICK_SPAN, st, race.course.straights.len() as u32]);
+                        for s in &race.course.straights {
+                            ops.extend([f(s.start_distance), f(s.end_distance)]);
+                        }
+                    }
+                }
+                LastStraightRandom => {
+                    if let Some((fc_start, _)) = calc_final_corner_distance(race) {
+                        if let Some(s) = race.course.straights.iter().rev().find(|s| s.start_distance >= fc_start) {
+                            ops.extend([INIT_OP_WINDOW, st, f(s.start_distance), f(clamp_window_hi(s.start_distance, s.end_distance))]);
+                        }
+                    }
+                }
+                CornerRandom => {
+                    if let Some((s, e)) = calc_corner_distance(race, rh) {
+                        ops.extend([INIT_OP_WINDOW, st, f(s), f(clamp_window_hi(s, e))]);
+                    }
+                }
+                FinalCornerRandom => {
+                    if let Some((s, e)) = calc_final_corner_distance(race) {
+                        ops.extend([INIT_OP_WINDOW, st, f(s), f(clamp_window_hi(s, e))]);
+                    }
+                }
+                PhaseRandom => {
+                    let (lo, hi) = phase_window_bounds(race, rh);
+                    ops.extend([INIT_OP_WINDOW, st, f(lo), f(clamp_window_hi(lo, hi))]);
+                }
+                PhaseLaterHalfRandom => {
+                    let (lo, hi) = phase_window_bounds(race, rh);
+                    let mid = (hi - lo) * 0.5 + lo;
+                    let max_start = hi - 10.0;
+                    let hi_c = if mid > max_start { mid } else { max_start };
+                    ops.extend([INIT_OP_WINDOW, st, f(mid), f(hi_c)]);
+                }
+                PhaseFirstHalfRandom => {
+                    let (lo, hi) = phase_window_bounds(race, rh);
+                    let max_start = ((hi - lo) * 0.5 + lo) - 10.0;
+                    let hi_c = if lo > max_start { lo } else { max_start };
+                    ops.extend([INIT_OP_WINDOW, st, f(lo), f(hi_c)]);
+                }
+            }
+        }
+        K::AllCornerRandom { .. } => {
+            ops.extend([INIT_OP_ALL_CORNER, st, race.course.corners.len() as u32]);
+            for c in &race.course.corners {
+                ops.extend([f(c.start_distance), f(c.end_distance)]);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Builds the program and the state of the race as it stands.
 pub fn pack_skills(race: &Race) -> SkillPack {
-    build(race, true, true)
+    build(race, true, true, false)
 }
 
 /// [`pack_skills`] without the labels (faster).
 pub fn pack_skills_unlabeled(race: &Race) -> SkillPack {
-    build(race, false, true)
+    build(race, false, true, false)
 }
 
 /// [`pack_skills`] with explicit control over labels and live-slot layout (`allow_live`).
 /// Disabling `allow_live` when no two lobbies share a base program avoids `LIVE_SLOT_WORDS` state bloat
 /// and keeps `UMA_LIVE_SLOTS = false` (scalarized program reads).
 pub fn pack_skills_opts(race: &Race, labels: bool, allow_live: bool) -> SkillPack {
-    build(race, labels, allow_live)
+    build(race, labels, allow_live, false)
 }
 
-fn build(race: &Race, labels: bool, allow_live: bool) -> SkillPack {
-    let live_layout = allow_live && (0..race.horses.len()).any(|i| live_skill(race, i).is_some());
-    let mut b = B { p: Vec::new(), s: Vec::new(), labels: labels.then(Vec::new), live: false, live_layout, zero_pd: 0 };
+/// Builds a pre-`tick::start` template `SkillPack` with the `PR_INIT` construct tape appended (`allow_live = false`).
+pub fn pack_skills_for_init(race: &Race, labels: bool) -> SkillPack {
+    build(race, labels, false, true)
+}
+
+fn build(race: &Race, labels: bool, allow_live: bool, emit_init: bool) -> SkillPack {
+    let live_layout = allow_live && !emit_init && (0..race.horses.len()).any(|i| live_skill(race, i).is_some());
+    let mut b = B {
+        p: Vec::new(),
+        s: Vec::new(),
+        labels: labels.then(Vec::new),
+        live: false,
+        live_layout,
+        zero_pd: 0,
+        init_ops: emit_init.then(Vec::new),
+    };
     let n = race.horses.len();
     let sp = &race.data.param.Skill;
     b.prog(PR_WORDS);
@@ -554,6 +715,28 @@ fn build(race: &Race, labels: bool, allow_live: bool) -> SkillPack {
             pack_skill(race, &mut b, i, s, shared_ps, sleep, counter);
         }
     }
+    if let Some(mut ops) = b.init_ops.take() {
+        // ai::create_ai -> TargetSpeed::new draws, in horse order after skill::create_skill.
+        let p = &race.data.param;
+        for (i, h) in race.horses.iter().enumerate() {
+            let a = match h.horse_data.running_style {
+                crate::sim::defs::RunningStyle::Nige => p.forceInMoveTargetSpeedAddRunningOut,
+                crate::sim::defs::RunningStyle::Senko => p.forceInMoveTargetSpeedAddProceding,
+                crate::sim::defs::RunningStyle::Sashi => p.forceInMoveTargetSpeedAddInsertion,
+                crate::sim::defs::RunningStyle::Oikomi => p.forceInMoveTargetSpeedAddChasing,
+                crate::sim::defs::RunningStyle::None => 0.0,
+            };
+            if !crate::sim::util::approximately(a, 0.0) {
+                let lo = if a > 0.0 { 0.0 } else { -p.forceInMoveTargetSpeedAddRandomRange };
+                let hi = if a > 0.0 { p.forceInMoveTargetSpeedAddRandomRange } else { 0.0 };
+                ops.extend([INIT_OP_FORCE_IN_MOVE, i as u32, f(lo), f(hi), f(a)]);
+            }
+        }
+        ops.push(INIT_OP_END);
+        let init_at = b.prog(ops.len() as u32);
+        b.p[init_at as usize..init_at as usize + ops.len()].copy_from_slice(&ops);
+        b.p[PR_INIT as usize] = init_at;
+    }
     b.p[PR_STATE_WORDS as usize] = b.s.len() as u32;
     SkillPack { program: b.p, state: b.s, labels: b.labels.unwrap_or_default() }
 }
@@ -594,6 +777,11 @@ fn pack_skill(race: &Race, b: &mut B, i: usize, s: usize, ps: u32, sleep: u32, c
         }
         None => NO_OWN_RNG,
     };
+    if own_rng != NO_OWN_RNG {
+        if let Some(ops) = &mut b.init_ops {
+            ops.extend([INIT_OP_STREAM_BEGIN, base.id as u32, own_rng]);
+        }
+    }
     let observation = (own.is_some() as u32 * OBS_OBSERVED)
         | (sm.is_silent(s) as u32 * OBS_SILENT)
         | (entry.muted_skills.contains(&base.id) as u32 * OBS_MUTED);
@@ -796,10 +984,16 @@ fn pack_skill(race: &Race, b: &mut B, i: usize, s: usize, ps: u32, sleep: u32, c
             b.pw(pd + k, v);
         }
     }
+    if own_rng != NO_OWN_RNG {
+        if let Some(ops) = &mut b.init_ops {
+            ops.push(INIT_OP_STREAM_END);
+        }
+    }
     let ps_meta = field(m.rarity, 8, "rarity")
         | PSF_GENERAL * (m.is_general_skill == 1) as u32
         | PSF_TIME_MINUS_ONE * (m.details[0].float_ability_time == -1) as u32
         | PSF_SPECIFIC * specific as u32
+        | PSF_ACTIVATE_LOT * (m.activate_lot == 1) as u32
         | field(tags.len() as i32, 16, "tags") << 16;
     for (k, v) in [
         (PS_ID, base.id as u32),

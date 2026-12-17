@@ -17,6 +17,10 @@ pub const SELFTEST_RNG: &[u8] = spv!("selftest_rng");
 pub const MATHCHECK: &[u8] = spv!("mathcheck");
 pub const STAGE_PRE_STEP: &[u8] = spv!("stage_pre_step");
 pub const STAGE_POST_STEP: &[u8] = spv!("stage_post_step");
+pub const STAGE_INIT_CONSTRUCT: &[u8] = spv!("stage_init_construct");
+pub const STAGE_INIT_GATE: &[u8] = spv!("stage_init_gate");
+pub const STAGE_INIT_START: &[u8] = spv!("stage_init_start");
+pub const STAGE_INIT_TAIL: &[u8] = spv!("stage_init_tail");
 /// Stage::PreUpdate.
 pub const STAGE_PRE_UPDATE: &[u8] = spv!("stage_pre_update");
 /// Stage::SkillsFirst / SkillsSecond (bindings: state, params, -, skill program, skill state).
@@ -46,6 +50,10 @@ pub const ALL: &[(&str, &[u8])] = &[
     ("mathcheck", MATHCHECK),
     ("stage_pre_step", STAGE_PRE_STEP),
     ("stage_post_step", STAGE_POST_STEP),
+    ("stage_init_construct", STAGE_INIT_CONSTRUCT),
+    ("stage_init_gate", STAGE_INIT_GATE),
+    ("stage_init_start", STAGE_INIT_START),
+    ("stage_init_tail", STAGE_INIT_TAIL),
     ("stage_pre_update", STAGE_PRE_UPDATE),
     ("stage_skills_first", STAGE_SKILLS_FIRST),
     ("stage_skills_second", STAGE_SKILLS_SECOND),

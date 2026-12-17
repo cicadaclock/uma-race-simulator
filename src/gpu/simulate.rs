@@ -26,6 +26,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::init::{GpuInitializer, LobbyTemplate};
 use super::layout;
 use super::pack;
 use super::run::{self, BatchWriter, Lanes, Runner, Shared, Staged, Staging};
@@ -111,6 +112,8 @@ pub struct GpuSim<'g> {
     runner: Runner<'g>,
     /// The kernels built with live slots, for calls with a live skill (built on the first).
     live_runner: std::sync::OnceLock<Runner<'g>>,
+    /// GPU-side race initializer (built upfront with `runner`).
+    initializer: GpuInitializer<'g>,
     params: Buffer<'g>,
     /// CPU threads that build races (default: all but one, which feeds the GPU) and run the CPU's races.
     pub threads: usize,
@@ -168,15 +171,16 @@ fn out_of_memory(e: &str) -> bool {
         || e.contains("past the device's limit")
 }
 
-/// The result fields the GPU keeps, by plane; the rest are fixed once the race has started (taken from the CPU's
-/// copy then).
-const RESULT_PLANES: [layout::Field; 7] = [
+/// The result fields the GPU keeps, by plane; only `running_style` and `skill_ids` are static per lobby.
+const RESULT_PLANES: [layout::Field; 9] = [
     layout::H_FINISH_ORDER,
     layout::H_FINISH_TIME_RAW,
     layout::H_FINISH_TIME_SCALED,
     layout::H_FINISH_TIME_DIFF_FROM_PREV,
+    layout::H_DELAY_TIME_SAVED,
     layout::H_LS_START_DISTANCE,
     layout::H_GUTS_ORDER,
+    layout::H_WIZ_ORDER,
     layout::H_DEFEAT,
 ];
 
@@ -194,8 +198,6 @@ struct Plan<'a, 'g> {
 
 #[derive(Clone, Default)]
 struct Fixed {
-    start_delay_time: f32,
-    wiz_order: i32,
     running_style: i32,
     skill_ids: Vec<i32>,
 }
@@ -203,9 +205,19 @@ struct Fixed {
 impl<'g> GpuSim<'g> {
     pub fn new(gpu: &'g Gpu, data: &'g GameData) -> Result<GpuSim<'g>> {
         let runner = Runner::new(gpu)?;
+        let initializer = GpuInitializer::new(gpu)?;
         let params = gpu.upload(&pack::pack_params(&data.param).words)?;
         let threads = thread::available_parallelism().map_or(4, |n| n.get());
-        Ok(GpuSim { gpu, data, runner, live_runner: std::sync::OnceLock::new(), params, threads, batch: None })
+        Ok(GpuSim {
+            gpu,
+            data,
+            runner,
+            live_runner: std::sync::OnceLock::new(),
+            initializer,
+            params,
+            threads,
+            batch: None,
+        })
     }
 
     /// Each race's results, in input order: what `sim::simulate(x, data).results` gives, bit for bit.
@@ -366,6 +378,9 @@ impl<'g> GpuSim<'g> {
         out: &mut [RaceOutcome],
         report: &mut Report,
     ) -> Result<Vec<usize>> {
+        if !plan.allow_live {
+            return self.run_gpu_init(inputs, idx, plan, outcomes, out, report);
+        }
         let Plan { runner, batch, skill_words, max_skill_bytes, allow_live } = *plan;
         let builders = self.threads.saturating_sub(1).max(1);
         let shared = Shared::default();
@@ -428,12 +443,12 @@ impl<'g> GpuSim<'g> {
                             finish_time_raw: f32::from_bits(at(1, h)),
                             finish_time_scaled: f32::from_bits(at(2, h)),
                             finish_diff_time: f32::from_bits(at(3, h)),
-                            start_delay_time: f.start_delay_time,
-                            last_spurt_start_distance: f32::from_bits(at(4, h)),
-                            guts_order: at(5, h) as i32,
-                            wiz_order: f.wiz_order,
+                            start_delay_time: f32::from_bits(at(4, h)),
+                            last_spurt_start_distance: f32::from_bits(at(5, h)),
+                            guts_order: at(6, h) as i32,
+                            wiz_order: at(7, h) as i32,
                             running_style: f.running_style,
-                            defeat: at(6, h) as i32,
+                            defeat: at(8, h) as i32,
                         }
                     })
                     .collect();
@@ -463,6 +478,181 @@ impl<'g> GpuSim<'g> {
                 }
             }
             prev = Some(dev);
+        }
+        Ok(flagged)
+    }
+
+    /// GPU-side initialization path (`!allow_live`): builds one CPU [`LobbyTemplate`] per unique lobby in parallel,
+    /// uploads only templates + per-lane seeds, initializes lanes on the GPU, and steps them.
+    fn run_gpu_init(
+        &self,
+        inputs: &[RaceInput],
+        idx: &[usize],
+        plan: &Plan<'_, 'g>,
+        outcomes: bool,
+        out: &mut [RaceOutcome],
+        report: &mut Report,
+    ) -> Result<Vec<usize>> {
+        let Plan { runner, batch, max_skill_bytes, .. } = *plan;
+        let init = &self.initializer;
+        let shared = Shared::default();
+        let batches: Vec<&[usize]> = idx.chunks(batch).collect();
+        report.batches = batches.len();
+
+        // Discover unique lobbies across all batches and build one template per distinct lobby in parallel.
+        let t_tpl = Instant::now();
+        let mut key_to_tid: HashMap<u64, usize> = HashMap::new();
+        let mut reps: Vec<usize> = Vec::new();
+        let mut lane_tid: Vec<Option<usize>> = Vec::with_capacity(idx.len());
+        for &k in idx {
+            if k == PAD_LANE {
+                lane_tid.push(None);
+                continue;
+            }
+            let key = lobby_key(&inputs[k]);
+            let tid = *key_to_tid.entry(key).or_insert_with(|| {
+                let id = reps.len();
+                reps.push(k);
+                id
+            });
+            lane_tid.push(Some(tid));
+        }
+        let data = self.data;
+        let templates: Vec<Option<LobbyTemplate>> = par_map(&reps, self.threads, |&k| {
+            let _arena = ThreadArena::attach();
+            // Template outlives the arena scope, so build outside arena.
+            arena::outside(|| LobbyTemplate::build(&inputs[k], data, false, &shared))
+        });
+        report.build += t_tpl.elapsed();
+
+        let mut flagged = Vec::new();
+        let mut prev: Option<Lanes> = None;
+        let mut offset = 0usize;
+        for b_lanes in &batches {
+            let mut batch_tids: Vec<usize> = Vec::new();
+            let mut global_to_local: HashMap<usize, usize> = HashMap::new();
+            let mut lane_specs: Vec<(i32, Option<usize>)> = Vec::with_capacity(b_lanes.len());
+            for (j, &k) in b_lanes.iter().enumerate() {
+                if k == PAD_LANE {
+                    lane_specs.push((0, None));
+                    continue;
+                }
+                let gtid = lane_tid[offset + j].unwrap();
+                if templates[gtid].is_none() {
+                    flagged.push(k);
+                    lane_specs.push((0, None));
+                    continue;
+                }
+                let ltid = *global_to_local.entry(gtid).or_insert_with(|| {
+                    let id = batch_tids.len();
+                    batch_tids.push(gtid);
+                    id
+                });
+                lane_specs.push((inputs[k].random_seed, Some(ltid)));
+            }
+            // Borrow-free slice of Option<LobbyTemplate> for this batch (move out temporarily or slice directly).
+            let batch_templates_all = if batch_tids.len() == templates.len() {
+                None
+            } else {
+                Some(batch_tids)
+            };
+            let t_init = Instant::now();
+            let (dev, _, _init_gpu_dt) = if let Some(btids) = &batch_templates_all {
+                // Remap lane_specs directly to global template indices when reusing full slice: simpler and zero-copy!
+                let global_specs: Vec<(i32, Option<usize>)> = lane_specs
+                    .iter()
+                    .map(|&(seed, opt_l)| (seed, opt_l.map(|l| btids[l])))
+                    .collect();
+                init.init_batch(&templates, &global_specs, &self.params, max_skill_bytes, prev.take())?
+            } else {
+                let global_specs: Vec<(i32, Option<usize>)> = b_lanes
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &k)| {
+                        if k == PAD_LANE {
+                            (0, None)
+                        } else {
+                            let gtid = lane_tid[offset + j].unwrap();
+                            if templates[gtid].is_some() { (inputs[k].random_seed, Some(gtid)) } else { (0, None) }
+                        }
+                    })
+                    .collect();
+                init.init_batch(&templates, &global_specs, &self.params, max_skill_bytes, prev.take())?
+            };
+            report.build += t_init.elapsed();
+
+            let counter_words = if outcomes {
+                b_lanes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(j, &k)| (k != PAD_LANE).then_some(lane_tid[offset + j]).flatten())
+                    .filter_map(|gtid| templates[gtid].as_ref())
+                    .map(|t| 2 * t.horse_meta.iter().map(|h| h.skill_ids.len()).sum::<usize>())
+                    .max()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let t_step = Instant::now();
+            let planes = self.run_batch(runner, &dev, counter_words)?;
+            report.steps += t_step.elapsed();
+
+            let lanes = dev.lanes;
+            for (l, &k) in b_lanes.iter().enumerate() {
+                if k == PAD_LANE {
+                    continue;
+                }
+                let gtid = lane_tid[offset + l].unwrap();
+                let Some(tpl) = templates[gtid].as_ref() else {
+                    continue;
+                };
+                if planes.fault[l] != 0 || planes.done[l] == 0 {
+                    flagged.push(k);
+                    continue;
+                }
+                let at = |p: usize, h: usize| planes.result[p][h * lanes + l];
+                out[k].results = (0..inputs[k].horses.len())
+                    .map(|h| HorseResult {
+                        finish_order: at(0, h) as i32,
+                        finish_time_raw: f32::from_bits(at(1, h)),
+                        finish_time_scaled: f32::from_bits(at(2, h)),
+                        finish_diff_time: f32::from_bits(at(3, h)),
+                        start_delay_time: f32::from_bits(at(4, h)),
+                        last_spurt_start_distance: f32::from_bits(at(5, h)),
+                        guts_order: at(6, h) as i32,
+                        wiz_order: at(7, h) as i32,
+                        running_style: tpl.horse_meta[h].running_style,
+                        defeat: at(8, h) as i32,
+                    })
+                    .collect();
+                if outcomes {
+                    let mut word = 0;
+                    out[k].horses = tpl
+                        .horse_meta
+                        .iter()
+                        .enumerate()
+                        .map(|(h, meta)| {
+                            let skills = meta
+                                .skill_ids
+                                .iter()
+                                .map(|&skill_id| {
+                                    let count = |w: usize| planes.counters[w * lanes + l];
+                                    let c = SkillCount { skill_id, events: count(word), spans: count(word + 1) };
+                                    word += 2;
+                                    c
+                                })
+                                .collect();
+                            HorseOutcome {
+                                skills,
+                                rushed_seconds: f32::from_bits(planes.rushed_seconds[h * lanes + l]),
+                                positioning_bits: planes.positioning_bits[h * lanes + l],
+                            }
+                        })
+                        .collect();
+                }
+            }
+            prev = Some(dev);
+            offset += b_lanes.len();
         }
         Ok(flagged)
     }
@@ -611,8 +801,6 @@ fn build_into(
                                 block[j].0.clone_from(&state.words);
                                 block[j].1.clone_from(&skills.state);
                                 let f = r.horses.iter().map(|h| Fixed {
-                                    start_delay_time: h.delay_time_saved,
-                                    wiz_order: h.wiz_order,
                                     running_style: h.horse_data.running_style as i32,
                                     skill_ids: h.skill_manager.skills.iter().map(|s| s.id).collect(),
                                 });
