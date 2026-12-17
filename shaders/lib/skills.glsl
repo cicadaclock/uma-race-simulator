@@ -1096,13 +1096,22 @@ void skills_update_group(uint owner, int priority, float dt) {
             if (k0 + j < n && distance < Sf(sleep + k0 + j)) asleep |= 1u << j;
         }
         uint m = min(16u, n - k0);
+#if defined(SKILLS_PROBE) && SKILLS_PROBE == 1
         for (uint j = 0u; j < m; j++) {
             uint s = P(list + k0 + j);
-#if defined(SKILLS_PROBE) && SKILLS_PROBE == 1
             probe_count += s + (asleep >> j & 1u);
-            continue;
-#endif
-            bool own_prev = (in_prev >> min(s, 31u) & 1u) != 0u;
+        }
+        continue;
+#else
+        uint mask_m = (1u << m) - 1u;
+        uint active_bits = (!reserved_any && prev_count == 0u) ? (~asleep & mask_m) : mask_m;
+        uint wave_bits = subgroupOr(active_bits);
+        while (wave_bits != 0u) {
+            uint j = uint(findLSB(wave_bits));
+            wave_bits &= wave_bits - 1u;
+            if (((active_bits >> j) & 1u) == 0u) continue;
+            uint s = P(list + k0 + j);
+            bool own_prev = prev_count != 0u && ((in_prev >> min(s, 31u)) & 1u) != 0u;
             bool skippable = !reserved_any && !own_prev;
             if (skippable && (asleep >> j & 1u) != 0u) continue;
             SkillRead r;
@@ -1120,6 +1129,7 @@ void skills_update_group(uint owner, int priority, float dt) {
                 refreshed = true;
             }
         }
+#endif
     }
     if (refreshed) skill_refresh_min_sleep(sleep, n);
 }

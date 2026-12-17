@@ -31,8 +31,8 @@ pub const STEP_KERNELS: [(&str, &[u8]); 4] = [
 
 /// Every kernel's buffers: state, params, course blocks, skill programs, skill state, lobby data.
 pub const KERNEL_BUFFERS: usize = 6;
-/// Push constants: lanes, dt.
-pub const KERNEL_PUSH_BYTES: u32 = 8;
+/// Push constants: lanes, dt, lane_offset.
+pub const KERNEL_PUSH_BYTES: u32 = 12;
 
 /// Names a race's course block: lanes with the same key share one block.
 pub fn course_key(race: &Race) -> String {
@@ -445,8 +445,32 @@ impl Lanes<'_> {
     }
     /// How many lanes' races have ended (reads one plane).
     pub fn count_done(&self, gpu: &Gpu) -> Result<usize> {
+        Ok(self.active_range(gpu)?.0)
+    }
+
+    /// Reads `R_RACE_DONE` (one plane) and returns `(done_count, lane_offset, active_groups)` covering the
+    /// tightest 64-lane workgroup span `[first_active_wg ..= last_active_wg]` of unfinished lanes.
+    pub fn active_range(&self, gpu: &Gpu) -> Result<(usize, u32, u32)> {
         let plane: Vec<u32> = gpu.read_at(&self.state, layout::R_RACE_DONE.race() as usize * self.lanes, self.lanes)?;
-        Ok(plane.iter().filter(|&&v| v != 0).count())
+        let mut done = 0usize;
+        let mut first_active = usize::MAX;
+        let mut last_active = 0usize;
+        for (l, &v) in plane.iter().enumerate() {
+            if v != 0 {
+                done += 1;
+            } else {
+                if first_active == usize::MAX {
+                    first_active = l;
+                }
+                last_active = l;
+            }
+        }
+        if done == self.lanes {
+            return Ok((done, 0, 0));
+        }
+        let first_wg = (first_active as u32) / 64;
+        let last_wg = (last_active as u32) / 64;
+        Ok((done, first_wg * 64, last_wg - first_wg + 1))
     }
 }
 
@@ -573,23 +597,36 @@ impl<'g> Runner<'g> {
 
     /// Runs `n` steps of every lane (ended races stay as they are) in one submission.
     pub fn steps(&self, lanes: &Lanes, params: &Buffer, n: u32) -> Result<Duration> {
+        self.steps_range(lanes, params, n, 0, (lanes.lanes as u32).div_ceil(64))
+    }
+
+    /// Runs `n` steps over the active workgroup slice `[lane_offset .. lane_offset + groups * 64)`.
+    pub fn steps_range(&self, lanes: &Lanes, params: &Buffer, n: u32, lane_offset: u32, groups: u32) -> Result<Duration> {
+        if n == 0 || groups == 0 {
+            return Ok(Duration::ZERO);
+        }
         let kernels: Vec<&Kernel> = self.kernels.iter().collect();
-        let push: [u32; 2] = [lanes.lanes as u32, DT.to_bits()];
+        let push: [u32; 3] = [lanes.lanes as u32, DT.to_bits(), lane_offset];
         let buffers = [&lanes.state, params, &lanes.courses, &lanes.programs, &lanes.skill_state, &lanes.lobbies];
-        self.gpu.dispatch_sequence(&kernels, &buffers, as_bytes(&push), (lanes.lanes as u32).div_ceil(64), n)
+        self.gpu.dispatch_sequence(&kernels, &buffers, as_bytes(&push), groups, n)
     }
 
     /// Runs `n` steps (in submissions of up to 20) with a timestamp after every kernel; returns each step kernel's
     /// name and GPU time over the `n` steps.
     pub fn profile(&self, lanes: &Lanes, params: &Buffer, n: u32) -> Result<Vec<(&'static str, Duration)>> {
+        self.profile_range(lanes, params, n, 0, (lanes.lanes as u32).div_ceil(64))
+    }
+
+    /// [`Runner::profile`] restricted to an active workgroup slice.
+    pub fn profile_range(&self, lanes: &Lanes, params: &Buffer, n: u32, lane_offset: u32, groups: u32) -> Result<Vec<(&'static str, Duration)>> {
         let kernels: Vec<&Kernel> = self.kernels.iter().collect();
-        let push: [u32; 2] = [lanes.lanes as u32, DT.to_bits()];
+        let push: [u32; 3] = [lanes.lanes as u32, DT.to_bits(), lane_offset];
         let buffers = [&lanes.state, params, &lanes.courses, &lanes.programs, &lanes.skill_state, &lanes.lobbies];
         let mut total = vec![Duration::ZERO; kernels.len()];
         let mut left = n;
         while left > 0 {
             let k = left.min(20);
-            let per = self.gpu.profile_sequence(&kernels, &buffers, as_bytes(&push), (lanes.lanes as u32).div_ceil(64), k)?;
+            let per = self.gpu.profile_sequence(&kernels, &buffers, as_bytes(&push), groups, k)?;
             for (t, p) in total.iter_mut().zip(per) {
                 *t += p;
             }
@@ -601,12 +638,29 @@ impl<'g> Runner<'g> {
     /// Runs `n` steps in as many submissions as it takes to keep each near `budget` (Windows resets a GPU that
     /// stays busy for 2 s). `pace` carries the measured time per step from call to call (start it at zero).
     pub fn steps_paced(&self, lanes: &Lanes, params: &Buffer, n: u32, budget: Duration, pace: &mut Duration) -> Result<Duration> {
+        self.steps_paced_range(lanes, params, n, budget, pace, 0, (lanes.lanes as u32).div_ceil(64))
+    }
+
+    /// [`Runner::steps_paced`] restricted to an active workgroup slice.
+    pub fn steps_paced_range(
+        &self,
+        lanes: &Lanes,
+        params: &Buffer,
+        n: u32,
+        budget: Duration,
+        pace: &mut Duration,
+        lane_offset: u32,
+        groups: u32,
+    ) -> Result<Duration> {
+        if groups == 0 {
+            return Ok(Duration::ZERO);
+        }
         let mut total = Duration::ZERO;
         let mut left = n;
         while left > 0 {
             let k = if pace.is_zero() { 1 } else { ((budget.as_secs_f64() / pace.as_secs_f64()) as u32).clamp(1, left) };
             let k = k.min(left);
-            let t = self.steps(lanes, params, k)?;
+            let t = self.steps_range(lanes, params, k, lane_offset, groups)?;
             *pace = t / k;
             total += t;
             left -= k;

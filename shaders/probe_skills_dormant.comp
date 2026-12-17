@@ -5,6 +5,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
 #define STATE_BINDING 0
 #define PARAMS_BINDING 1
@@ -25,10 +26,10 @@
 #include "skills.glsl"
 
 layout(local_size_x = 64) in;
-layout(push_constant) uniform Push { uint lanes; float dt; } pc;
+layout(push_constant) uniform Push { uint lanes; float dt; uint lane_offset; } pc;
 
 void main() {
-    st_lane = gl_GlobalInvocationID.x;
+    st_lane = pc.lane_offset + gl_GlobalInvocationID.x;
     if (st_lane >= pc.lanes) return;
     st_lanes = pc.lanes;
     if (r_race_done()) return;  // the race ended in an earlier step

@@ -17,7 +17,7 @@
 layout(std430, binding = 6) restrict readonly buffer InitData { uint init_buf[]; };
 
 layout(local_size_x = 64) in;
-layout(push_constant) uniform Push { uint lanes; float dt; } pc;
+layout(push_constant) uniform Push { uint lanes; float dt; uint lane_offset; } pc;
 
 const uint INIT_OP_END = 0u;
 const uint INIT_OP_STREAM_BEGIN = 1u;

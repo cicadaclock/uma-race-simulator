@@ -299,9 +299,7 @@ impl<'g> GpuSim<'g> {
                 let sorted_keys: Vec<u64> = order.iter().map(|&n| keys[n]).collect();
                 gpu_lanes = order.iter().map(|&n| gpu_lanes[n]).collect();
                 // Wave32 lobby alignment: when running many diverse lobbies with <32 seeds each, pad each lobby's
-                // run to a multiple of 32 lanes (dummy R_RACE_DONE=1 lanes). Every Wave32 then holds exactly ONE
-                // lobby -> 100% uniform SkillProgram/LobbyData/CourseBuffer SGPR reads and zero cross-lobby SIMT
-                // divergence, while utilizing idle SIMD wave slots on the GPU!
+                // run to a multiple of 32 lanes (dummy R_RACE_DONE=1 lanes) so every Wave32 holds one lobby.
                 if !live && self.batch.is_none() {
                     let max_batch = run::batch_lanes(self.gpu, skill_words, max_skill_bytes);
                     let mut padded: Vec<usize> = Vec::with_capacity(gpu_lanes.len());
@@ -685,22 +683,23 @@ impl<'g> GpuSim<'g> {
         }
         let mut pace = Duration::ZERO;
         let mut steps = 0u32;
-        while steps < MAX_STEPS {
+        let (mut done_cnt, mut lane_offset, mut groups) = dev.active_range(self.gpu)?;
+        while steps < MAX_STEPS && done_cnt < dev.lanes {
+            // Once races start finishing (or on distance-sorted multi-lobby batches), check every 100 steps to
+            // shrink the active workgroup slice faster.
+            let chunk = if do_prof { 200 } else if done_cnt > 0 { 100 } else { 200 };
             if do_prof && (steps == 0 || steps == 600 || steps == 1200 || steps == 1800) {
-                let per = runner.profile(dev, &self.params, 200)?;
+                let per = runner.profile_range(dev, &self.params, chunk, lane_offset, groups)?;
                 let sum: Duration = per.iter().map(|p| p.1).sum();
-                let items: Vec<String> = per.iter().map(|(n, d)| format!("{n}:{:.0}us", d.as_secs_f64() * 1e6 / 200.0)).collect();
-                eprintln!("[profile] step {steps:4}: total={:.0}us/step | {}", sum.as_secs_f64() * 1e6 / 200.0, items.join(" "));
+                let items: Vec<String> = per.iter().map(|(n, d)| format!("{n}:{:.0}us", d.as_secs_f64() * 1e6 / chunk as f64)).collect();
+                eprintln!("[profile] step {steps:4} (wgs={groups}): total={:.0}us/step | {}", sum.as_secs_f64() * 1e6 / chunk as f64, items.join(" "));
             } else {
-                runner.steps_paced(dev, &self.params, 200, Duration::from_millis(250), &mut pace)?;
+                runner.steps_paced_range(dev, &self.params, chunk, Duration::from_millis(250), &mut pace, lane_offset, groups)?;
             }
-            steps += 200;
-            let done_cnt = dev.count_done(self.gpu)?;
+            steps += chunk;
+            (done_cnt, lane_offset, groups) = dev.active_range(self.gpu)?;
             if do_prof {
-                eprintln!("[profile] after step {steps:4}: done={done_cnt}/{}", dev.lanes);
-            }
-            if done_cnt == dev.lanes {
-                break;
+                eprintln!("[profile] after step {steps:4}: done={done_cnt}/{} (active wgs={groups}, offset={lane_offset})", dev.lanes);
             }
         }
         let m = layout::MAX_HORSES;

@@ -21,7 +21,7 @@
 #include "course_path.glsl"
 
 layout(local_size_x = 64) in;
-layout(push_constant) uniform Push { uint lanes; float dt; } pc;
+layout(push_constant) uniform Push { uint lanes; float dt; uint lane_offset; } pc;
 
 void init_conserve_power(uint i) {
     float pstat = h_cp_base_power_stat(i) + apply_modifier(i, MOD_POWER, 0.0);

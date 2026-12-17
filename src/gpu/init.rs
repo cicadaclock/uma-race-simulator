@@ -245,7 +245,7 @@ impl<'g> GpuInitializer<'g> {
         let init_buf = self.gpu.upload(&init_words)?;
 
         let groups = (lanes as u32).div_ceil(64);
-        let push_zero: [u32; 2] = [lanes as u32, 0.0f32.to_bits()];
+        let push_zero: [u32; 3] = [lanes as u32, 0.0f32.to_bits(), 0];
         let t0 = Instant::now();
         self.construct.dispatch(
             &[&state, params, &courses_buf, &programs_buf, &skill_state, &lobbies_buf, &init_buf],

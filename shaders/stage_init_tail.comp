@@ -27,7 +27,7 @@
 #include "end_step.glsl"
 
 layout(local_size_x = 64) in;
-layout(push_constant) uniform Push { uint lanes; float dt; } pc;
+layout(push_constant) uniform Push { uint lanes; float dt; uint lane_offset; } pc;
 
 float perm_stat(uint h, int param, float base) {
     float v = base;

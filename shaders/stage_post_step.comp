@@ -27,10 +27,10 @@
 #include "analysis.glsl"
 
 layout(local_size_x = 64) in;
-layout(push_constant) uniform Push { uint lanes; float dt; } pc;
+layout(push_constant) uniform Push { uint lanes; float dt; uint lane_offset; } pc;
 
 void main() {
-    st_lane = gl_GlobalInvocationID.x;
+    st_lane = pc.lane_offset + gl_GlobalInvocationID.x;
     if (st_lane >= pc.lanes) return;
     st_lanes = pc.lanes;
     if (r_race_done()) return;

@@ -322,20 +322,24 @@ fn run(args: &Args) -> Result<bool, String> {
         let mut table: Vec<(u64, Vec<(&str, Duration)>)> = Vec::new();
         // (first step, timed by kernel, wall ms per step, races still running after it)
         let mut chunks: Vec<(u64, bool, f64, usize)> = Vec::new();
+        let (mut done, mut lane_offset, mut groups) = dev.active_range(&gpu)?;
         loop {
+            if done == dev.lanes {
+                break;
+            }
             let start = done_steps;
             let wall = Instant::now();
             let window = profiled && WINDOWS.contains(&start);
             if window {
-                let per = runner.profile(&dev, &params, 200)?;
+                let per = runner.profile_range(&dev, &params, 200, lane_offset, groups)?;
                 gpu_time += per.iter().map(|p| p.1).sum::<Duration>();
                 table.push((start, per));
             } else {
-                gpu_time += runner.steps_paced(&dev, &params, 200, Duration::from_millis(250), &mut pace)?;
+                gpu_time += runner.steps_paced_range(&dev, &params, 200, Duration::from_millis(250), &mut pace, lane_offset, groups)?;
             }
             let ms = wall.elapsed().as_secs_f64() * 1e3 / 200.0;
             done_steps += 200;
-            let done = dev.count_done(&gpu)?;
+            (done, lane_offset, groups) = dev.active_range(&gpu)?;
             chunks.push((start, window, ms, dev.lanes - done));
             // The last races of a batch still running (the batch waits for them): which they are.
             if done < dev.lanes && dev.lanes - done <= 16 {
