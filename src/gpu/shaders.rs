@@ -13,8 +13,6 @@ pub const SELFTEST_OPS: &[u8] = spv!("selftest_ops");
 /// `System.Random` streams, one per invocation.
 pub const SELFTEST_RNG: &[u8] = spv!("selftest_rng");
 
-/// gpu_mathcheck: Mathf.Pow / Mathf.Log10 call sites over a range of stats.
-pub const MATHCHECK: &[u8] = spv!("mathcheck");
 pub const STAGE_PRE_STEP: &[u8] = spv!("stage_pre_step");
 pub const STAGE_POST_STEP: &[u8] = spv!("stage_post_step");
 pub const STAGE_INIT_CONSTRUCT: &[u8] = spv!("stage_init_construct");
@@ -47,7 +45,6 @@ pub const PROBE_SKILLS_DORMANT: &[u8] = spv!("probe_skills_dormant");
 pub const ALL: &[(&str, &[u8])] = &[
     ("selftest_ops", SELFTEST_OPS),
     ("selftest_rng", SELFTEST_RNG),
-    ("mathcheck", MATHCHECK),
     ("stage_pre_step", STAGE_PRE_STEP),
     ("stage_post_step", STAGE_POST_STEP),
     ("stage_init_construct", STAGE_INIT_CONSTRUCT),
