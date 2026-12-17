@@ -386,7 +386,13 @@ mod tests {
 
     #[test]
     fn base_target_speed_lookup() {
-        let mut c = BaseTargetSpeeds { section_change_distance: 100.0, sections: vec![BaseSpeedInfo::default(); 24], race_base_speed: 20.0, is_initialized: false };
+        let mut c = BaseTargetSpeeds {
+            section_change_distance: 100.0,
+            sections: vec![BaseSpeedInfo::default(); 24],
+            sec_thresh: std::array::from_fn(|k| k as f32 * 100.0),
+            race_base_speed: 20.0,
+            is_initialized: false,
+        };
         assert_eq!(base_target_speed_at(&c, 50.0), 20.0);
         c.is_initialized = true;
         for (k, b) in c.sections.iter_mut().enumerate() {
