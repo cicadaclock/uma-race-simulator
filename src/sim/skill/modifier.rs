@@ -93,12 +93,21 @@ pub struct SkillModifierReceiver {
     pub modifier: ModifierDict,
     /// Expired natural-deceleration speed modifiers, handed back once by `apply_one_time_skill_modifier`.
     pub one_time_skill_modifier: ModifierDict,
+    /// Bit `param as u32` is set iff `modifier` currently has a non-empty list for `param`.
+    pub mod_mask: u32,
+    /// Number of non-infinite modifiers currently in `modifier` (when 0, `update_modifiers` is a no-op).
+    pub timed_count: u32,
+    /// Bit `param as u32` is set iff `one_time_skill_modifier` has a non-empty list for `param`.
+    pub otm_mask: u32,
 }
 
 impl SkillModifierReceiver {
     /// Ticks every modifier and drops the expired ones (keys in insertion order, each list backwards). Expired
     /// `CurrentSpeedWithNaturalDeceleration` modifiers move to `one_time_skill_modifier`.
     pub fn update_modifiers(&mut self, dt: f32) {
+        if self.timed_count == 0 {
+            return;
+        }
         for k in 0..self.modifier.len() {
             let t = self.modifier[k].0;
             let mut i = self.modifier[k].1.len();
@@ -106,33 +115,56 @@ impl SkillModifierReceiver {
                 i -= 1;
                 if self.modifier[k].1[i].update(dt) {
                     let m = self.modifier[k].1.remove(i);
+                    self.timed_count -= 1;
                     if t == SkillModifierParam::CurrentSpeedWithNaturalDeceleration {
                         add(&mut self.one_time_skill_modifier, t, m);
+                        self.otm_mask |= 1u32 << (t as u32);
                     }
                 }
+            }
+            if self.modifier[k].1.is_empty() {
+                self.mod_mask &= !(1u32 << (t as u32));
             }
         }
     }
 
     pub fn add_modifier(&mut self, t: SkillModifierParam, m: SkillParamModifier) {
+        if !m.is_time_infinite {
+            self.timed_count += 1;
+        }
+        self.mod_mask |= 1u32 << (t as u32);
         add(&mut self.modifier, t, m);
     }
 
+    #[inline]
     pub fn has_modifier(&self, t: SkillModifierParam) -> bool {
-        list(&self.modifier, t).is_some_and(|l| !l.is_empty())
+        (self.mod_mask & (1u32 << (t as u32))) != 0
     }
 
     /// `value` with every modifier of `t` applied in insertion order.
+    #[inline]
     pub fn apply_modifier(&self, t: SkillModifierParam, value: f32) -> f32 {
+        if (self.mod_mask & (1u32 << (t as u32))) == 0 {
+            return value;
+        }
         list(&self.modifier, t).map_or(value, |l| l.iter().fold(value, |x, m| m.apply(x)))
     }
 
+    #[inline]
     pub fn apply_modifier_bool(&self, t: SkillModifierParam, value: bool) -> bool {
+        if (self.mod_mask & (1u32 << (t as u32))) == 0 {
+            return value;
+        }
         list(&self.modifier, t).map_or(value, |l| l.iter().fold(value, |b, m| m.apply_bool(b)))
     }
 
     /// Applies and consumes the handed-back modifiers of `t`.
+    #[inline]
     pub fn apply_one_time_skill_modifier(&mut self, t: SkillModifierParam, value: f32) -> f32 {
+        if (self.otm_mask & (1u32 << (t as u32))) == 0 {
+            return value;
+        }
+        self.otm_mask &= !(1u32 << (t as u32));
         match list_mut(&mut self.one_time_skill_modifier, t) {
             Some(l) if !l.is_empty() => {
                 let x = l.iter().fold(value, |x, m| m.apply(x));
@@ -144,7 +176,13 @@ impl SkillModifierReceiver {
     }
 
     pub fn remove_modifier(&mut self, t: SkillModifierParam) {
+        if (self.mod_mask & (1u32 << (t as u32))) == 0 {
+            return;
+        }
+        self.mod_mask &= !(1u32 << (t as u32));
         if let Some(l) = list_mut(&mut self.modifier, t) {
+            let removed_timed = l.iter().filter(|m| !m.is_time_infinite).count() as u32;
+            self.timed_count -= removed_timed;
             l.clear();
         }
     }
@@ -152,6 +190,9 @@ impl SkillModifierReceiver {
     /// Extends modifier `id`. One that already left `modifier` (expired, cleared or handed back) no longer affects
     /// anything, so not finding it is a no-op.
     pub fn add_ability_time(&mut self, t: SkillModifierParam, id: u64, additional_ability_time: f32) {
+        if (self.mod_mask & (1u32 << (t as u32))) == 0 {
+            return;
+        }
         if let Some(m) = list_mut(&mut self.modifier, t).and_then(|l| l.iter_mut().find(|m| m.id == id)) {
             m.add_ability_time(additional_ability_time);
         }

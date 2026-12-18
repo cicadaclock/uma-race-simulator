@@ -13,6 +13,24 @@ use crate::rng::RaceRandom;
 /// Frame step in seconds. The game's float literal, not 1/15.
 pub const DT: f32 = 0.0666;
 
+/// Exact number of `DT` subtractions required for a positive cooldown `cd` to reach `<= 0.0` under IEEE-754 f32.
+/// Returns 0 if `cd <= 0.0`, or `u32::MAX` if `cd > 450.0` (> 6,756 steps, longer than any race).
+#[inline]
+pub fn cd_steps(mut cd: f32) -> u32 {
+    if cd <= 0.0 {
+        return 0;
+    }
+    if cd > 450.0 {
+        return u32::MAX;
+    }
+    let mut n = 0u32;
+    while 0.0 < cd {
+        cd -= DT;
+        n += 1;
+    }
+    n
+}
+
 /// Placeholder for a lookup `GameData` doesn't expose yet (e.g. item_data).
 pub fn master<T>(what: &str) -> T {
     todo!("GameData lookup not wired yet: {what}")
@@ -145,6 +163,8 @@ pub struct Race<'a> {
     pub record_frames: bool,
     /// Source of `SkillParamModifier::id`, which stands in for object identity.
     pub next_modifier_id: u64,
+    /// Number of DT steps executed so far (0 during `first_frame`, 1 on first `tick::step`, ...).
+    pub step_count: u32,
 }
 
 pub fn lookup_course_set(data: &GameData, course_set_id: i32) -> RaceCourseSet {
@@ -182,6 +202,7 @@ pub fn init<'a>(input: &'a RaceInput, data: &'a GameData) -> Race<'a> {
         record_every_step: false,
         record_frames: true,
         next_modifier_id: 0,
+        step_count: 0,
     };
     let params = course::load_course_params(data, &race.info);
     race.course = course::create_course_event(&params);

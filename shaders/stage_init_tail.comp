@@ -1,0 +1,94 @@
+#version 460
+// GPU-side second half of first_frame (dt = 0) + tick::start tail (Field, PostUpdate, Order/Finish, EndOfFrame,
+// is_complete_first_update = true, update_distance_diff_max, clear frame_all_finished, refresh timed_mod_mask).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
+#define STATE_BINDING 0
+#define PARAMS_BINDING 1
+#define COURSE_BINDING 2
+#define SORT_SCRATCH 0u
+#include "exact.glsl"
+#include "race_state.glsl"
+#include "sort.glsl"
+#include "modifiers.glsl"
+#include "queries.glsl"
+#include "stats.glsl"
+#include "transcend.glsl"
+#include "course_buffer.glsl"
+#include "skill_layout.glsl"
+#include "skill_state.glsl"
+#include "field.glsl"
+#include "post_update.glsl"
+#include "order.glsl"
+#include "finish.glsl"
+#include "end_of_frame.glsl"
+#include "end_step.glsl"
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform Push { uint lanes; float dt; uint lane_offset; } pc;
+
+float perm_stat(uint h, int param, float base) {
+    float v = base;
+    if (mod_present(h, param)) {
+        uint n = uint(h_mod_count(h));
+        for (uint k = 0u; k < n; k++) {
+            int p = h_mod_param(h, k);
+            if (p > param) break;
+            if (p != param) continue;
+            uint fl = h_mod_flags(h, k);
+            if ((fl & MOD_INFINITE) != 0u) {
+                v = (fl & MOD_SET) != 0u ? h_mod_value(h, k) : v + h_mod_value(h, k);
+            }
+        }
+    }
+    return clamp_stat(v);
+}
+
+void main() {
+    st_lane = gl_GlobalInvocationID.x;
+    if (st_lane >= pc.lanes) return;
+    st_lanes = pc.lanes;
+    if (r_race_done()) return;
+    lob_begin();
+    // 1. Remainder of first_frame (dt = 0.0)
+    field_stage(0.0);
+    post_update(0.0);
+    bool is_end = r_frame_all_finished();
+    if (is_end) finish_frame();
+    else calc_horse_order(0.0);
+    end_of_frame(0.0);
+    // 2. first_frame & tick::start tail
+    uint n = uint(r_num_horses());
+    for (uint i = 0u; i < n; i++) set_h_is_complete_first_update(i, true);
+    if (!is_end) update_distance_diff_max();
+    set_r_frame_all_finished(false);
+    // 3. Re-sync timed_mod_mask with LobbyData's precomp_* stats (invalidating only if a seed-dependent infinite
+    //    Guts/Power/Wiz skill differed from the template's infinite stat value).
+    for (uint i = 0u; i < n; i++) {
+        uint tm = 0u;
+        uint mc = uint(h_mod_count(i));
+        for (uint k = 0u; k < mc; k++) {
+            if ((h_mod_flags(i, k) & MOD_INFINITE) == 0u) {
+                tm |= 1u << uint(h_mod_param(i, k));
+            }
+        }
+        float pg = perm_stat(i, MOD_GUTS, h_base_guts_adjusted(i));
+        float pp = perm_stat(i, MOD_POWER, h_base_pow_adjusted(i));
+        float pk_wiz_base = (h_wiz_alt_mechanics(i) & WIZ_POSITION_KEEP) != 0u
+            ? h_base_wiz_adjusted_alt(i)
+            : h_base_wiz_adjusted(i);
+        float pw = perm_stat(i, MOD_WIZ, pk_wiz_base);
+        if (floatBitsToUint(pg) != floatBitsToUint(h_template_perm_guts(i))) tm |= 1u << uint(MOD_GUTS);
+        if (floatBitsToUint(pp) != floatBitsToUint(h_template_perm_pow(i))) tm |= 1u << uint(MOD_POWER);
+        if (floatBitsToUint(pw) != floatBitsToUint(h_template_perm_wiz_pk(i))) tm |= 1u << uint(MOD_WIZ);
+        set_h_timed_mod_mask(i, tm);
+    }
+    uint f = r_gpu_fault();
+    if (transcend_fault) f |= 32u;
+    if (exact_unsettled) f |= FAULT_EXACT;
+    if (skills_out_of_range) f |= FAULT_SKILLS;
+    if (f != r_gpu_fault()) set_r_gpu_fault(f);
+    if (f != 0u) set_r_race_done(true);
+}

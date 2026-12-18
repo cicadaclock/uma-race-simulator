@@ -1,0 +1,38 @@
+#version 450
+// Microbenchmark: compares SoA vs Wave32 AoSoA vs Persistent Multi-Step on RX 7900 XT.
+// Simulates touching `touch_words` per lane out of `stride_words` per lane for `inner_steps` steps.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) restrict buffer StateBuf { float data[]; };
+
+layout(push_constant) uniform Push {
+    uint lanes;
+    uint stride_words;  // total words per lane (e.g. 1024 = 4 KB, or 24576 = 96 KB)
+    uint touch_words;   // words read & updated per step (e.g. 256 = 1 KB)
+    uint inner_steps;   // 1 for single-step dispatch, 64 for persistent multi-step
+    uint mode;          // 0 = pure SoA, 1 = Wave32 AoSoA
+};
+
+void main() {
+    uint lane = gl_GlobalInvocationID.x;
+    if (lane >= lanes) return;
+
+    uint tile = lane >> 5;
+    uint in_tile = lane & 31u;
+    uint tile_base = tile * (stride_words * 32u);
+
+    float acc = 0.0;
+    for (uint s = 0u; s < inner_steps; s++) {
+        // Read & update `touch_words` fields (simulating physics + scan + update)
+        for (uint w = 0u; w < touch_words; w++) {
+            uint idx = (mode == 0u) ? (w * lanes + lane) : (tile_base + w * 32u + in_tile);
+            float v = data[idx];
+            v = v * 0.99999 + 0.0001 + acc * 1e-7;
+            data[idx] = v;
+            acc += v;
+        }
+    }
+    // Prevent dead-code elimination
+    uint out_idx = (mode == 0u) ? lane : (tile_base + in_tile);
+    data[out_idx] = acc * 1e-5;
+}

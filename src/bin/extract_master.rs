@@ -36,8 +36,11 @@ struct Names {
     race: BTreeMap<i64, String>,
     /// By skill id: [name, desc, rarity, icon_id, disp_order].
     skill: BTreeMap<i64, Value>,
+    /// Evolved skills (rarity 6), by skill id: [card_id, talent rank, the gold skill it evolves]. The gold is the card's
+    /// awakening skill unlocked at that rank (`available_skill_set.need_rank`).
+    skill_evolve: BTreeMap<i64, Value>,
     /// By skill id: SP to learn it with no hints, its group's lower tiers included (a gold also pays for the white it
-    /// replaces, ◎ for ○). Skills that can't be bought (uniques) are absent.
+    /// replaces, ◎ for ○; an evolved skill for its gold). Skills that can't be bought (uniques) are absent.
     skill_sp: BTreeMap<i64, i64>,
     /// By race_track_id.
     track: BTreeMap<i64, String>,
@@ -76,7 +79,22 @@ fn write_names(src: &Path, dst: &Path) -> Result<(), String> {
             FROM skill_data s JOIN single_mode_skill_need_point n ON n.id = s.id",
         )
         .map_err(e)?;
-    let skill_sp = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
+    let mut skill_sp: BTreeMap<i64, i64> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
+
+    let mut st = c
+        .prepare(
+            "SELECT u.skill_id, u.card_id, u.rank, a.skill_id FROM skill_upgrade_description u
+            JOIN available_skill_set a ON a.available_skill_set_id = u.card_id AND a.need_rank = u.rank ORDER BY u.skill_id",
+        )
+        .map_err(e)?;
+    let evolve: Vec<[i64; 4]> = st.query_map([], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?])).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
+    // An evolved skill costs what its gold did (evolving is free).
+    for &[id, _, _, base] in &evolve {
+        if let Some(&sp) = skill_sp.get(&base) {
+            skill_sp.insert(id, sp);
+        }
+    }
+    let skill_evolve = evolve.iter().map(|&[id, card, rank, base]| (id, json!([card, rank, base]))).collect();
 
     let apt = APT.map(|a| format!("proper_{a}")).join(", ");
     let mut top = c.prepare(&format!("SELECT skill_set, {apt} FROM card_rarity_data WHERE card_id = ?1 ORDER BY rarity DESC LIMIT 1")).map_err(e)?;
@@ -118,6 +136,6 @@ fn write_names(src: &Path, dst: &Path) -> Result<(), String> {
         .collect::<Result<_, _>>()
         .map_err(e)?;
 
-    let names = Names { card, chara, cm, race: text(28)?, skill, skill_sp, track: text(35)? };
+    let names = Names { card, chara, cm, race: text(28)?, skill, skill_evolve, skill_sp, track: text(35)? };
     std::fs::write(dst, serde_json::to_string(&names).map_err(|e| e.to_string())?).map_err(|e| format!("{}: {e}", dst.display()))
 }

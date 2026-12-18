@@ -10,6 +10,30 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 flate2 = "1"
 base64 = "0.22"
+ash = { version = "0.38", optional = true, default-features = false, features = ["loaded", "std", "debug"] }
+
+[features]
+gpu = ["dep:ash"]
+
+[[bin]]
+name = "gpu_microbench"
+required-features = ["gpu"]
+
+[[bin]]
+name = "gpu_selftest"
+required-features = ["gpu"]
+
+[[bin]]
+name = "gpu_racecheck"
+required-features = ["gpu"]
+
+[[bin]]
+name = "gpu_bench"
+required-features = ["gpu"]
+
+[[bin]]
+name = "gpu_results"
+required-features = ["gpu"]
 
 [profile.dev]
 opt-level = 1

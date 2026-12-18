@@ -162,6 +162,7 @@ fn horse(h: SaveHorse) -> HorseInput {
         muted_skills: Vec::new(),
         wiz_alt: None,
         muted_mechanics: 0,
+        track_positioning: false,
         observed_skills: Vec::new(),
     }
 }

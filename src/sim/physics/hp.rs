@@ -38,7 +38,10 @@ pub fn hp_per_sec(p: &Hp, rbs: f32, rate: f32, multi_hp_sub: f32, phase: Phase, 
     //   x   = gap * HpDecBase * rate * multiHpSub                       (one f64 expression)
     //   x * (HpGutsCoef / Sqrt(guts * HpGutsCoefSqrt) + 1)              (the factor one f64 expression)
     let f = |x: f32| x as f64;
-    let gap = mathf_pow((v - rbs) + p.SpeedGapParam1, 2.0) / p.SpeedGapParam1Pow;
+    let dv = (v - rbs) + p.SpeedGapParam1;
+    // Exact for all f32 in [-256, 256] (the f64 square of an f32 is exact and rounds once to f32).
+    let sq = if dv.abs() <= 256.0 { dv * dv } else { mathf_pow(dv, 2.0) };
+    let gap = sq / p.SpeedGapParam1Pow;
     let mut x = (f(gap) * f(p.HpDecBase) * f(rate) * f(multi_hp_sub)) as f32;
     if phase >= Phase::End {
         x = x * (f(p.HpGutsCoef) / f((guts * p.HpGutsCoefSqrt).sqrt()) + 1.0) as f32;

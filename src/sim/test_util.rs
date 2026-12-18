@@ -33,6 +33,7 @@ fn bare_race<'a>(data: &'a GameData, input: &'a RaceInput, seed: i32, horses: Ve
         course_lane: Default::default(),
         event_manager: Default::default(),
         accumulate_time_since_start: 0.0,
+        step_count: 0,
         behind_lane_threshold: 0.0,
         world_per_metre: 0.0,
         distance_diff_max: 0.0,

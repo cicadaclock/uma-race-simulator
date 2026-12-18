@@ -77,9 +77,12 @@ pub struct OrderChangeCounter {
     /// Counts overtakes (true) or times overtaken (false).
     pub is_up: bool,
     pub num_race_horse: i32,
-    /// Remaining cooldown per other horse, indexed by horse index.
+    /// Remaining cooldown per other horse, indexed by horse index (used only when `dt != DT`).
     pub count_target_cool_down: [f32; ORDER_CHANGE_COOLDOWN_SLOTS],
+    /// Step number at which each target's cooldown reaches `<= 0.0` (exact when stepping with `DT`).
+    pub expire_step: [u32; ORDER_CHANGE_COOLDOWN_SLOTS],
     pub count_cool_down_time: f32,
+    pub cd_steps: u32,
     pub change_count_phase_start: i32,
     pub change_count_phase_middle: i32,
     pub change_count_phase_end_after: i32,
@@ -94,11 +97,23 @@ pub struct OrderChangeCounter {
 
 impl OrderChangeCounter {
     pub fn new_up(num_race_horse: i32, count_cool_down_time: f32) -> Self {
-        OrderChangeCounter { is_up: true, num_race_horse, count_cool_down_time, ..Default::default() }
+        OrderChangeCounter {
+            is_up: true,
+            num_race_horse,
+            count_cool_down_time,
+            cd_steps: crate::sim::race::cd_steps(count_cool_down_time),
+            ..Default::default()
+        }
     }
 
     pub fn new_down(num_race_horse: i32, count_cool_down_time: f32) -> Self {
-        OrderChangeCounter { is_up: false, num_race_horse, count_cool_down_time, ..Default::default() }
+        OrderChangeCounter {
+            is_up: false,
+            num_race_horse,
+            count_cool_down_time,
+            cd_steps: crate::sim::race::cd_steps(count_cool_down_time),
+            ..Default::default()
+        }
     }
 }
 
@@ -123,21 +138,33 @@ pub fn order_change_counter_update(race: &mut Race, i: usize, is_up: bool, dt: f
     } else {
         (cur > prev).then(|| horse_index_at_order(race, cur - 1))
     };
+    let step = race.step_count;
+    let use_steps = step > 0 && dt == crate::sim::race::DT;
     let h = &mut race.horses[i];
     let counter = if is_up { &mut h.order_change_counter_up } else { &mut h.order_change_counter_down };
-    for cd in counter.count_target_cool_down.iter_mut() {
-        *cd = *cd - dt;
-        if 0.0 > *cd {
-            *cd = 0.0;
+    counter.is_order_change_per_frame = false;
+    if !use_steps {
+        for cd in counter.count_target_cool_down.iter_mut() {
+            *cd = *cd - dt;
+            if 0.0 > *cd {
+                *cd = 0.0;
+            }
         }
     }
-    counter.is_order_change_per_frame = false;
     let Some(target) = target else { return };
     let target = target as usize;
-    if !(0.0 >= counter.count_target_cool_down[target]) {
-        return;
+    if use_steps {
+        if step < counter.expire_step[target] {
+            return;
+        }
+        counter.expire_step[target] = step.saturating_add(counter.cd_steps);
+    } else {
+        if !(0.0 >= counter.count_target_cool_down[target]) {
+            return;
+        }
+        counter.count_target_cool_down[target] = counter.count_cool_down_time;
+        counter.expire_step[target] = step.saturating_add(counter.cd_steps);
     }
-    counter.count_target_cool_down[target] = counter.count_cool_down_time;
     counter.is_order_change_per_frame = true;
     match phase {
         0 => counter.change_count_phase_start += 1,

@@ -52,7 +52,8 @@ pub struct Wake {
     pub sentinel: u32,
 }
 
-const NO_SENTINEL: u32 = u32::MAX;
+/// `Wake::sentinel` when there is none.
+pub const NO_SENTINEL: u32 = u32::MAX;
 
 impl Wake {
     const NOW: Wake = Wake { phase: i32::MIN, distance: f32::NEG_INFINITY, sentinel: NO_SENTINEL };
@@ -572,8 +573,45 @@ fn term_wake(race: &Race, owner: usize, t: &SkillTrigger) -> Option<Wake> {
             (Some(&(lo, _)), Some(&(_, hi))) if !(h.distance > hi) => Wake::distance(lo),
             _ => Wake::NEVER,
         },
+        K::Furlong => never_or(growing(value_lh(race, owner, &t.kind), Some(i32::MIN)).map(|n| {
+            if n <= 0 { Wake::NOW } else { Wake::distance((n.min(50000) * 200 - 1) as f32) }
+        })),
+        K::ActivateCountLaterHalf => never_or(growing(h.activate_skill_count_by_distance[1], Some(i32::MIN)).map(|n| {
+            if n <= 0 { Wake::NOW } else { Wake::distance(race.info.race_course_set.distance as f32 * 0.5) }
+        })),
+        K::Corner | K::FinalCorner if check_value(0, op, rh) => Wake::NOW,
+        K::Corner => Wake::distance(corner_from(race)),
+        K::FinalCorner => Wake::distance(final_corner_from(race)),
+        K::OrderFinalCornerEnd if h.final_corner_end_order != -1 => Wake::NOW,
+        K::OrderFinalCornerEnd => Wake::distance(final_corner_from(race)),
+        K::LastSpurt | K::IsLastSpurt if h.ai.last_spurt_calc_count > 0 => Wake::NOW,
+        K::IsLastSpurt if check_value(0, op, rh) => Wake::NOW,
+        K::LastSpurt | K::IsLastSpurt => Wake::phase(2),
+        K::OrderLastSpurt if h.last_spurt_order >= 0 => Wake::NOW,
+        K::OrderLastSpurt => Wake::phase(2),
         _ => Wake::NOW,
     })
+}
+
+pub fn corner_from(race: &Race) -> f32 {
+    race.course.event_param.course_event_corner.first().map_or(f32::INFINITY, |e| e.param._distance)
+}
+
+pub fn final_corner_from(race: &Race) -> f32 {
+    race.course.corners.iter().filter(|c| c.is_final_corner).fold(f32::INFINITY, |m, c| if c.start_distance < m { c.start_distance } else { m })
+}
+
+/// For a term on a fact fixed from the start (the kinds `term_wake` wakes now or never), whether it holds; `None`
+/// for any other term. For the GPU (`gpu::skills`), which keeps the CPU's wakes and reads this instead of the value.
+pub fn fixed_truth(race: &Race, owner: usize, t: &SkillTrigger) -> Option<bool> {
+    use SkillTriggerKind as K;
+    match t.kind {
+        K::CourseCornerCount | K::Grade | K::RaceId | K::Time | K::CourseDistance | K::IsDirtGrade | K::GateNumber
+        | K::PostNumber | K::BaseSpeed | K::BaseStamina | K::BasePower | K::BaseGuts | K::BaseWiz | K::GroundType
+        | K::GroundCondition | K::CourseRotation | K::CourseDistanceType | K::Weather | K::Season | K::RaceTrackId
+        | K::RunningStyle | K::Motivation | K::Popularity | K::Latched(_) => Some(check_value(value_lh(race, owner, &t.kind), t.op, t.value_rh)),
+        _ => None,
+    }
 }
 
 /// The collection's wake from its terms' current state (`None` if any term is impure).
@@ -724,7 +762,8 @@ mod tests {
             for (id, s) in &g.skills {
                 for d in &s.details {
                     for text in [&d.precondition, &d.condition] {
-                        for term in text.split(['@', '&']).filter(|t| !t.is_empty()) {
+                        // "0": the game's own filler on an unused detail (evolved 100101111's second, no abilities).
+                        for term in text.split(['@', '&']).filter(|t| !t.is_empty() && *t != "0") {
                             checked += 1;
                             let built = parse_term(term).and_then(|(kw, op, rh)| create_trigger(&mut race, r, kw, op, rh));
                             if built.is_none() {
