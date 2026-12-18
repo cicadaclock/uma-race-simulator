@@ -762,7 +762,8 @@ mod tests {
             for (id, s) in &g.skills {
                 for d in &s.details {
                     for text in [&d.precondition, &d.condition] {
-                        for term in text.split(['@', '&']).filter(|t| !t.is_empty()) {
+                        // "0": the game's own filler on an unused detail (evolved 100101111's second, no abilities).
+                        for term in text.split(['@', '&']).filter(|t| !t.is_empty() && *t != "0") {
                             checked += 1;
                             let built = parse_term(term).and_then(|(kw, op, rh)| create_trigger(&mut race, r, kw, op, rh));
                             if built.is_none() {
